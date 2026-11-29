@@ -1,0 +1,18 @@
+services:
+  trading-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: trading-agent-backend
+    restart: always
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+    ports:
+      - "${PORT:-8000}:8000"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

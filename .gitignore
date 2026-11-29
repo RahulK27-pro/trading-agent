@@ -1,0 +1,35 @@
+# Python & Environment
+.env
+.env.local
+.env.*.local
+*.env
+!backend/.env.example
+!dashboard/.env.example
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Next.js / Vercel
+node_modules/
+dashboard/node_modules/
+dashboard/.next/
+dashboard/out/
+.vercel/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Logs & OS
+*.log
+/logs/
+/backend/logs/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

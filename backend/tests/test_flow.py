@@ -1,0 +1,829 @@
+"""Deterministic end-to-end and API guardrail tests for the trading-agent backend."""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import json
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+
+from app.broker.symbol_sync import (  # noqa: E402
+    GROWW_INSTRUMENTS_URL,
+    UPSTOX_INSTRUMENTS_URL,
+    sync_watchlist_symbols,
+)
+from app.config import Settings  # noqa: E402
+from app.db import IST, now_utc, set_supabase_client  # noqa: E402
+from app.main import create_app, process_proposal_decision  # noqa: E402
+from app.models import (  # noqa: E402
+    Candle,
+    NewsSentimentResult,
+    TechnicalPrediction,
+)
+from app.scheduler import MarketScheduler  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# In-memory MockSupabaseClient
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 string or datetime into a timezone-aware datetime."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value:
+        try:
+            normalized = value.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(normalized)
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _compare_gte(row_value: Any, target_value: Any) -> bool:
+    """Compare column and filter values for `.gte()` with ISO timestamp awareness."""
+    if row_value is None:
+        return False
+    row_dt = _parse_iso_datetime(row_value)
+    target_dt = _parse_iso_datetime(target_value)
+    if row_dt is not None and target_dt is not None:
+        return row_dt >= target_dt
+    return row_value >= target_value
+
+
+@dataclass
+class MockSupabaseResponse:
+    """Response object mirroring supabase-py's `.data` and `.count` attributes."""
+
+    data: list[dict[str, Any]]
+    count: int | None = None
+
+
+class MockQueryBuilder:
+    """Fluent query builder supporting select, insert, update, eq, gte, and execute."""
+
+    def __init__(self, store: MockSupabaseClient, table_name: str) -> None:
+        self._store = store
+        self._table_name = table_name
+        self._operation: str = "select"
+        self._columns: str = "*"
+        self._count_mode: str | None = None
+        self._payload: Any = None
+        self._filters: list[tuple[str, str, Any]] = []
+
+    def select(
+        self, columns: str = "*", count: str | None = None
+    ) -> MockQueryBuilder:
+        self._operation = "select"
+        self._columns = columns
+        self._count_mode = count
+        return self
+
+    def insert(
+        self, payload: dict[str, Any] | list[dict[str, Any]]
+    ) -> MockQueryBuilder:
+        self._operation = "insert"
+        self._payload = payload
+        return self
+
+    def update(self, payload: dict[str, Any]) -> MockQueryBuilder:
+        self._operation = "update"
+        self._payload = payload
+        return self
+
+    def eq(self, column: str, value: Any) -> MockQueryBuilder:
+        self._filters.append(("eq", column, value))
+        return self
+
+    def gte(self, column: str, value: Any) -> MockQueryBuilder:
+        self._filters.append(("gte", column, value))
+        return self
+
+    def _matches(self, row: dict[str, Any]) -> bool:
+        for op, col, expected in self._filters:
+            actual = row.get(col)
+            if op == "eq" and actual != expected:
+                return False
+            if op == "gte" and not _compare_gte(actual, expected):
+                return False
+        return True
+
+    def _project_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        if self._columns.strip() == "*":
+            return copy.deepcopy(row)
+        cols = [c.strip() for c in self._columns.split(",") if c.strip()]
+        return {col: copy.deepcopy(row.get(col)) for col in cols}
+
+    def execute(self) -> MockSupabaseResponse:
+        return self._store._execute_query(self)
+
+
+class MockSupabaseClient:
+    """Thread-safe in-memory Supabase client supporting atomic conditional updates."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.tables: dict[str, list[dict[str, Any]]] = {
+            "watchlist": [],
+            "trade_proposals": [],
+            "executed_trades": [],
+        }
+
+    def table(self, name: str) -> MockQueryBuilder:
+        with self._lock:
+            self.tables.setdefault(name, [])
+        return MockQueryBuilder(self, name)
+
+    def _prepare_insert_row(
+        self, table_name: str, raw_row: dict[str, Any]
+    ) -> dict[str, Any]:
+        row = copy.deepcopy(raw_row)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if not row.get("id"):
+            row["id"] = str(uuid4())
+
+        if table_name == "watchlist":
+            row.setdefault("exchange", "NSE")
+            row.setdefault("is_active", True)
+            row.setdefault("created_at", now_iso)
+            row.setdefault("updated_at", now_iso)
+        elif table_name == "trade_proposals":
+            row.setdefault("status", "PENDING_APPROVAL")
+            row.setdefault("agent_reasoning", {})
+            row.setdefault("created_at", now_iso)
+        elif table_name == "executed_trades":
+            row.setdefault("is_paper_trade", True)
+            row.setdefault("status", "OPEN")
+            row.setdefault("pnl", 0.0)
+            row.setdefault("metadata", {})
+            row.setdefault("executed_at", now_iso)
+        else:
+            row.setdefault("created_at", now_iso)
+
+        return row
+
+    def _execute_query(self, query: MockQueryBuilder) -> MockSupabaseResponse:
+        with self._lock:
+            rows = self.tables.setdefault(query._table_name, [])
+
+            if query._operation == "insert":
+                items = (
+                    query._payload
+                    if isinstance(query._payload, list)
+                    else [query._payload]
+                )
+                inserted: list[dict[str, Any]] = []
+                for item in items:
+                    prepared = self._prepare_insert_row(query._table_name, item)
+                    rows.append(prepared)
+                    inserted.append(copy.deepcopy(prepared))
+                return MockSupabaseResponse(data=inserted)
+
+            if query._operation == "update":
+                updated: list[dict[str, Any]] = []
+                now_iso = datetime.now(timezone.utc).isoformat()
+                for row in rows:
+                    if query._matches(row):
+                        row.update(copy.deepcopy(query._payload))
+                        if query._table_name == "watchlist":
+                            row["updated_at"] = now_iso
+                        updated.append(copy.deepcopy(row))
+                return MockSupabaseResponse(data=updated)
+
+            matched = [row for row in rows if query._matches(row)]
+            projected = [query._project_row(row) for row in matched]
+            count = len(matched) if query._count_mode == "exact" else None
+            return MockSupabaseResponse(data=projected, count=count)
+
+
+# ---------------------------------------------------------------------------
+# Fake Telegram PTB objects
+# ---------------------------------------------------------------------------
+
+
+class FakePTBUpdater:
+    """Minimal async updater stub for python-telegram-bot Application."""
+
+    def __init__(self) -> None:
+        self.running = False
+
+    async def start_polling(self, drop_pending_updates: bool = True) -> None:
+        self.running = True
+
+    async def stop(self) -> None:
+        self.running = False
+
+
+class FakePTBBot:
+    """Captures outgoing Telegram bot messages without network calls."""
+
+    def __init__(self) -> None:
+        self.sent_messages: list[dict[str, Any]] = []
+
+    async def send_message(self, **kwargs: Any) -> SimpleNamespace:
+        self.sent_messages.append(kwargs)
+        return SimpleNamespace(message_id=len(self.sent_messages))
+
+
+class FakePTBApplication:
+    """In-memory replacement for `telegram.ext.Application`."""
+
+    def __init__(self) -> None:
+        self.bot = FakePTBBot()
+        self.updater = FakePTBUpdater()
+        self.handlers: list[Any] = []
+        self.running = False
+
+    def add_handler(self, handler: Any) -> None:
+        self.handlers.append(handler)
+
+    async def initialize(self) -> None:
+        return None
+
+    async def start(self) -> None:
+        self.running = True
+
+    async def stop(self) -> None:
+        self.running = False
+
+    async def shutdown(self) -> None:
+        return None
+
+
+class FakePTBApplicationBuilder:
+    """Fluent builder returning a shared `FakePTBApplication` instance."""
+
+    def __init__(self, app_factory: Callable[[], FakePTBApplication]) -> None:
+        self._app_factory = app_factory
+
+    def token(self, _token: str) -> FakePTBApplicationBuilder:
+        return self
+
+    def build(self) -> FakePTBApplication:
+        return self._app_factory()
+
+
+# ---------------------------------------------------------------------------
+# Shared test helpers & fixtures
+# ---------------------------------------------------------------------------
+
+
+def _make_settings(**overrides: Any) -> Settings:
+    """Create deterministic test Settings isolated from external credentials."""
+    defaults: dict[str, Any] = {
+        "paper_trading": True,
+        "api_bearer_token": "test-secret",
+        "telegram_bot_token": "123:abc",
+        "telegram_allowed_user_id": 999001,
+        "max_slippage_pct": 0.5,
+        "cooldown_minutes": 15,
+        "proposal_ttl_seconds": 60,
+        "upstox_analytics_token": "",
+        "groww_api_key": "",
+        "groww_totp_secret": "",
+        "gemini_api_key": "",
+        "supabase_url": "",
+        "supabase_service_key": "",
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def _seed_reliance_watchlist(sb: MockSupabaseClient) -> dict[str, Any]:
+    """Insert an active RELIANCE row into MockSupabase `watchlist`."""
+    res = (
+        sb.table("watchlist")
+        .insert(
+            {
+                "symbol": "RELIANCE",
+                "company_name": "Reliance Industries Ltd",
+                "isin": "INE002A01018",
+                "upstox_key": "NSE_EQ|INE002A01018",
+                "groww_symbol": "NSE-RELIANCE",
+                "exchange": "NSE",
+                "is_active": True,
+            }
+        )
+        .execute()
+    )
+    return res.data[0]
+
+
+def _seed_pending_proposal(
+    sb: MockSupabaseClient,
+    *,
+    entry_price: float = 1300.0,
+    stop_loss: float = 1290.0,
+    target_price: float = 1325.0,
+    expires_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Insert a `PENDING_APPROVAL` trade proposal into MockSupabase."""
+    exp = expires_at or (now_utc() + timedelta(seconds=60))
+    res = (
+        sb.table("trade_proposals")
+        .insert(
+            {
+                "symbol": "RELIANCE",
+                "isin": "INE002A01018",
+                "upstox_key": "NSE_EQ|INE002A01018",
+                "groww_symbol": "NSE-RELIANCE",
+                "side": "BUY",
+                "quantity": 7,
+                "entry_price": entry_price,
+                "stop_loss": stop_loss,
+                "target_price": target_price,
+                "risk_reward": 2.5,
+                "status": "PENDING_APPROVAL",
+                "agent_reasoning": {
+                    "scanner": {"symbol": "RELIANCE"},
+                    "technical": {"summary": "Clean breakout"},
+                    "news": {"summary": "Neutral"},
+                    "risk": {"approved": True, "quantity": 7},
+                },
+                "expires_at": exp.isoformat(),
+            }
+        )
+        .execute()
+    )
+    return res.data[0]
+
+
+def _build_breakout_sequence() -> list[Candle]:
+    """Build 24 baseline 1m candles + 1 strong bullish breakout candle on bar 25."""
+    base_ts = datetime(2026, 11, 29, 9, 30, 0, tzinfo=IST)
+    candles: list[Candle] = []
+
+    price = 1290.0
+    for idx in range(24):
+        open_p = round(price, 2)
+        price += 0.6 if idx % 2 == 0 else -0.45
+        close_p = round(price, 2)
+        high_p = round(max(open_p, close_p) + 0.3, 2)
+        low_p = round(min(open_p, close_p) - 0.3, 2)
+        candles.append(
+            Candle(
+                timestamp=base_ts + timedelta(minutes=idx),
+                open=open_p,
+                high=high_p,
+                low=low_p,
+                close=close_p,
+                volume=10_000,
+            )
+        )
+
+    # Bar 25: strong volume spike (4.17x MA20) + close above VWAP, EMA9 > EMA21, RSI ~67-72.
+    candles.append(
+        Candle(
+            timestamp=base_ts + timedelta(minutes=24),
+            open=1292.0,
+            high=1296.5,
+            low=1291.8,
+            close=1296.0,
+            volume=50_000,
+        )
+    )
+    return candles
+
+
+def _make_mock_gemini_client(
+    tech_prediction: TechnicalPrediction,
+    news_result: NewsSentimentResult,
+) -> tuple[SimpleNamespace, AsyncMock]:
+    """Create a mock `google.genai` client dispatching structured outputs by schema."""
+
+    async def _generate_content(
+        *, model: str, contents: Any, config: Any
+    ) -> SimpleNamespace:
+        schema = (
+            config.get("response_schema")
+            if isinstance(config, dict)
+            else getattr(config, "response_schema", None)
+        )
+        if schema is TechnicalPrediction or getattr(schema, "__name__", "") == "TechnicalPrediction":
+            return SimpleNamespace(parsed=tech_prediction)
+        if schema is NewsSentimentResult or getattr(schema, "__name__", "") == "NewsSentimentResult":
+            return SimpleNamespace(parsed=news_result)
+        raise AssertionError(f"Unexpected Gemini schema requested: {schema}")
+
+    generate_mock = AsyncMock(side_effect=_generate_content)
+    client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_mock)
+        )
+    )
+    return client, generate_mock
+
+
+def _make_telegram_callback_update(
+    *,
+    user_id: int,
+    data: str,
+    message_html: str = "<b>Proposal Card</b>",
+) -> tuple[SimpleNamespace, SimpleNamespace]:
+    """Construct a lightweight Telegram `Update` and its mock `CallbackQuery`."""
+    query = SimpleNamespace(
+        data=data,
+        message=SimpleNamespace(text_html=message_html, text=message_html),
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        callback_query=query,
+    )
+    return update, query
+
+
+@pytest.fixture(autouse=True)
+def _isolate_environment(monkeypatch: pytest.MonkeyPatch):
+    """Reset global Supabase cache and disable background recovery network calls."""
+    monkeypatch.setattr(
+        MarketScheduler, "_recover_active_session", AsyncMock(return_value=None)
+    )
+    yield
+    set_supabase_client(None)
+
+
+@pytest.fixture
+def fake_ptb_app(monkeypatch: pytest.MonkeyPatch) -> FakePTBApplication:
+    """Patch `telegram.ext.Application` so TelegramNotifier runs fully offline."""
+    ptb_app = FakePTBApplication()
+
+    class _FakeApplication:
+        @classmethod
+        def builder(cls) -> FakePTBApplicationBuilder:
+            return FakePTBApplicationBuilder(lambda: ptb_app)
+
+    monkeypatch.setattr("app.notify.telegram_bot.Application", _FakeApplication)
+    return ptb_app
+
+
+# ---------------------------------------------------------------------------
+# Test Cases
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_paper_breakout_to_telegram_and_approve(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """Full paper breakout flow: candle -> scanner -> Gemini -> Telegram -> approve -> 409 dup."""
+    settings = _make_settings(
+        paper_trading=True,
+        api_bearer_token="test-secret",
+        telegram_bot_token="123:abc",
+        telegram_allowed_user_id=999001,
+        max_slippage_pct=0.5,
+        cooldown_minutes=15,
+        proposal_ttl_seconds=60,
+    )
+    sb = MockSupabaseClient()
+    _seed_reliance_watchlist(sb)
+
+    tech_prediction = TechnicalPrediction(
+        approved=True,
+        side="BUY",
+        confidence=0.86,
+        entry_price=1296.0,
+        stop_loss=1286.0,
+        target_price=1320.0,
+        nifty_trend="BULLISH",
+        setup_quality="CLEAN_BREAKOUT",
+        summary="Strong 1m volume breakout above VWAP with bullish EMA alignment.",
+        support_level=1286.0,
+        resistance_level=1322.0,
+    )
+    news_result = NewsSentimentResult(
+        approved=True,
+        sentiment="NEUTRAL",
+        risk_flag="NONE",
+        headlines=["Reliance Retail expands store network in Q3"],
+        summary="No adverse earnings or regulatory news detected.",
+    )
+    gemini_client, generate_mock = _make_mock_gemini_client(
+        tech_prediction, news_result
+    )
+
+    app = create_app(settings=settings, supabase_client=sb)
+
+    async with app.router.lifespan_context(app):
+        app.state.pipeline._gemini_client = gemini_client
+        monkeypatch.setattr(
+            app.state.pipeline,
+            "_fetch_stock_headlines",
+            AsyncMock(return_value=["Reliance Retail expands store network in Q3"]),
+        )
+
+        # Inject 24 baseline 1m candles + 1 strong bullish breakout candle
+        for candle in _build_breakout_sequence():
+            await app.state.upstox_feed.inject_closed_candle(
+                "NSE_EQ|INE002A01018", candle
+            )
+
+        # 1. Proposal persisted in MockSupabase
+        proposals = sb.tables["trade_proposals"]
+        assert len(proposals) == 1
+        proposal = proposals[0]
+        proposal_id = proposal["id"]
+        assert proposal["status"] == "PENDING_APPROVAL"
+        assert proposal["symbol"] == "RELIANCE"
+        assert proposal["side"] == "BUY"
+        assert proposal["quantity"] > 0
+        assert proposal["risk_reward"] >= 2.0
+
+        reasoning = proposal["agent_reasoning"]
+        assert set(reasoning.keys()) == {"scanner", "technical", "news", "risk"}
+        assert reasoning["scanner"]["symbol"] == "RELIANCE"
+        assert reasoning["technical"]["setup_quality"] == "CLEAN_BREAKOUT"
+        assert reasoning["news"]["risk_flag"] == "NONE"
+        assert reasoning["risk"]["approved"] is True
+
+        expires_at = _parse_iso_datetime(proposal["expires_at"])
+        assert expires_at is not None
+        assert expires_at > now_utc()
+        assert generate_mock.await_count == 2
+
+        # 2. TelegramNotifier sent interactive card with approve:{id} / reject:{id}
+        assert len(fake_ptb_app.bot.sent_messages) == 1
+        sent_card = fake_ptb_app.bot.sent_messages[0]
+        assert sent_card["chat_id"] == 999001
+        button_row = sent_card["reply_markup"].inline_keyboard[0]
+        callback_datas = [btn.callback_data for btn in button_row]
+        assert callback_datas == [f"approve:{proposal_id}", f"reject:{proposal_id}"]
+
+        # 3. Cooldown blocks immediate second breakout candle 1 minute later
+        second_breakout = Candle(
+            timestamp=datetime(2026, 11, 29, 9, 55, 0, tzinfo=IST),
+            open=1296.0,
+            high=1298.5,
+            low=1295.8,
+            close=1298.0,
+            volume=60_000,
+        )
+        await app.state.upstox_feed.inject_closed_candle(
+            "NSE_EQ|INE002A01018", second_breakout
+        )
+        assert len(sb.tables["trade_proposals"]) == 1
+        assert generate_mock.await_count == 2
+
+        # 4. Unauthorized Telegram callback is rejected and leaves proposal PENDING_APPROVAL
+        unauth_update, unauth_query = _make_telegram_callback_update(
+            user_id=111111,
+            data=f"approve:{proposal_id}",
+            message_html=sent_card["text"],
+        )
+        await app.state.notifier._handle_callback(unauth_update, None)
+        unauth_query.answer.assert_awaited_once_with(
+            "Unauthorized user", show_alert=True
+        )
+        assert sb.tables["trade_proposals"][0]["status"] == "PENDING_APPROVAL"
+        assert len(sb.tables["executed_trades"]) == 0
+
+        # 5. Authorized Telegram callback approves proposal and records paper trade
+        auth_update, auth_query = _make_telegram_callback_update(
+            user_id=999001,
+            data=f"approve:{proposal_id}",
+            message_html=sent_card["text"],
+        )
+        await app.state.notifier._handle_callback(auth_update, None)
+
+        assert sb.tables["trade_proposals"][0]["status"] == "APPROVED"
+        assert sb.tables["trade_proposals"][0]["decided_via"] == "TELEGRAM"
+        assert sb.tables["trade_proposals"][0]["decided_at"] is not None
+
+        executed = sb.tables["executed_trades"]
+        assert len(executed) == 1
+        assert executed[0]["proposal_id"] == proposal_id
+        assert executed[0]["is_paper_trade"] is True
+        assert str(executed[0]["groww_order_id"]).startswith("PAPER-")
+        assert executed[0]["status"] == "OPEN"
+
+        auth_query.edit_message_text.assert_awaited_once()
+        edited_text = auth_query.edit_message_text.await_args.kwargs["text"]
+        assert "APPROVED" in edited_text
+
+        # Direct call check for process_proposal_decision atomic guard & duplicate API approve -> 409
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            dup_resp = await client.post(
+                f"/api/proposals/{proposal_id}/approve",
+                headers={"Authorization": "Bearer test-secret"},
+                json={"decided_via": "DASHBOARD"},
+            )
+        assert dup_resp.status_code == 409
+        assert len(sb.tables["executed_trades"]) == 1
+
+        # Also verify direct process_proposal_decision raises 409 on already-approved proposal
+        with pytest.raises(Exception) as exc_info:
+            await process_proposal_decision(
+                app.state,
+                proposal_id=proposal_id,
+                action="approve",
+                decided_via="TELEGRAM",
+            )
+        assert getattr(exc_info.value, "status_code", None) == 409
+
+
+def test_api_approve_slippage_guard_aborts(fake_ptb_app: FakePTBApplication) -> None:
+    """Approval aborts with 409 and marks FAILED when live LTP exceeds max_slippage_pct."""
+    settings = _make_settings(max_slippage_pct=0.5, api_bearer_token="test-secret")
+    sb = MockSupabaseClient()
+    proposal = _seed_pending_proposal(sb, entry_price=1300.0)
+    proposal_id = proposal["id"]
+
+    app = create_app(settings=settings, supabase_client=sb)
+    with TestClient(app) as client:
+        # Inject LTP 1315.0 (~1.15% slippage > 0.5% threshold)
+        app.state.upstox_feed._latest_ltp["NSE_EQ|INE002A01018"] = 1315.0
+
+        resp = client.post(
+            f"/api/proposals/{proposal_id}/approve",
+            headers={"Authorization": "Bearer test-secret"},
+            json={"decided_via": "DASHBOARD"},
+        )
+
+    assert resp.status_code == 409
+    assert "slippage" in resp.json()["detail"].lower()
+    assert sb.tables["trade_proposals"][0]["status"] == "FAILED"
+    assert len(sb.tables["executed_trades"]) == 0
+
+
+def test_api_approve_expired_proposal_returns_410(
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """Expired PENDING_APPROVAL proposal returns 410 Gone and transitions to EXPIRED."""
+    settings = _make_settings(api_bearer_token="test-secret")
+    sb = MockSupabaseClient()
+    proposal = _seed_pending_proposal(
+        sb, expires_at=now_utc() - timedelta(seconds=15)
+    )
+    proposal_id = proposal["id"]
+
+    app = create_app(settings=settings, supabase_client=sb)
+    with TestClient(app) as client:
+        resp = client.post(
+            f"/api/proposals/{proposal_id}/approve",
+            headers={"Authorization": "Bearer test-secret"},
+            json={"decided_via": "DASHBOARD"},
+        )
+
+    assert resp.status_code == 410
+    assert sb.tables["trade_proposals"][0]["status"] == "EXPIRED"
+    assert len(sb.tables["executed_trades"]) == 0
+
+
+def test_api_reject_and_bearer_auth(fake_ptb_app: FakePTBApplication) -> None:
+    """Bearer auth rejects missing/wrong tokens with 401; reject & health endpoints succeed."""
+    settings = _make_settings(paper_trading=True, api_bearer_token="test-secret")
+    sb = MockSupabaseClient()
+    _seed_reliance_watchlist(sb)
+    proposal = _seed_pending_proposal(sb)
+    proposal_id = proposal["id"]
+
+    app = create_app(settings=settings, supabase_client=sb)
+    with TestClient(app) as client:
+        missing_auth = client.post(f"/api/proposals/{proposal_id}/reject")
+        assert missing_auth.status_code == 401
+
+        wrong_auth = client.post(
+            f"/api/proposals/{proposal_id}/reject",
+            headers={"Authorization": "Bearer wrong-secret"},
+        )
+        assert wrong_auth.status_code == 401
+
+        reject_resp = client.post(
+            f"/api/proposals/{proposal_id}/reject",
+            headers={"Authorization": "Bearer test-secret"},
+            json={"decided_via": "DASHBOARD"},
+        )
+        assert reject_resp.status_code == 200
+        reject_body = reject_resp.json()
+        assert reject_body["status"] == "REJECTED"
+        assert reject_body["proposal_id"] == proposal_id
+        assert sb.tables["trade_proposals"][0]["status"] == "REJECTED"
+        assert sb.tables["trade_proposals"][0]["decided_via"] == "DASHBOARD"
+
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        health_body = health_resp.json()
+        assert health_body["status"] == "ok"
+        assert health_body["paper_trading"] is True
+        assert health_body["active_watchlist_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_symbol_sync_matches_by_isin() -> None:
+    """sync_watchlist_symbols matches active watchlist rows by ISIN from Upstox gzip + Groww CSV."""
+    sb = MockSupabaseClient()
+    active_row = (
+        sb.table("watchlist")
+        .insert(
+            {
+                "symbol": "RELIANCE",
+                "isin": "INE002A01018",
+                "upstox_key": None,
+                "groww_symbol": None,
+                "is_active": True,
+            }
+        )
+        .execute()
+        .data[0]
+    )
+    inactive_row = (
+        sb.table("watchlist")
+        .insert(
+            {
+                "symbol": "TCS",
+                "isin": "INE467B01029",
+                "upstox_key": None,
+                "groww_symbol": None,
+                "is_active": False,
+            }
+        )
+        .execute()
+        .data[0]
+    )
+
+    upstox_payload = gzip.compress(
+        json.dumps(
+            [
+                {
+                    "segment": "NSE_EQ",
+                    "instrument_type": "EQ",
+                    "isin": "INE002A01018",
+                    "instrument_key": "NSE_EQ|INE002A01018",
+                },
+                {
+                    "segment": "NSE_FO",
+                    "instrument_type": "FUT",
+                    "isin": "INE002A01018",
+                    "instrument_key": "NSE_FO|12345",
+                },
+                {
+                    "segment": "NSE_EQ",
+                    "instrument_type": "EQ",
+                    "isin": "INE467B01029",
+                    "instrument_key": "NSE_EQ|INE467B01029",
+                },
+            ]
+        ).encode("utf-8")
+    )
+    groww_csv = "\n".join(
+        [
+            "exchange,segment,instrument_type,isin,groww_symbol,trading_symbol",
+            "NSE,CASH,EQ,INE002A01018,NSE-RELIANCE,RELIANCE",
+            "BSE,CASH,EQ,INE002A01018,BSE-RELIANCE,RELIANCE",
+            "NSE,CASH,EQ,INE467B01029,NSE-TCS,TCS",
+        ]
+    )
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == UPSTOX_INSTRUMENTS_URL:
+            return httpx.Response(200, content=upstox_payload)
+        if url == GROWW_INSTRUMENTS_URL:
+            return httpx.Response(200, text=groww_csv)
+        return httpx.Response(404, text="Not Found")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_mock_transport)
+    ) as http_client:
+        counts = await sync_watchlist_symbols(
+            supabase_client=sb, http_client=http_client
+        )
+
+    assert counts == {
+        "active_count": 1,
+        "matched_upstox": 1,
+        "matched_groww": 1,
+        "updated": 1,
+    }
+
+    rows_by_id = {row["id"]: row for row in sb.tables["watchlist"]}
+    assert rows_by_id[active_row["id"]]["upstox_key"] == "NSE_EQ|INE002A01018"
+    assert rows_by_id[active_row["id"]]["groww_symbol"] == "NSE-RELIANCE"
+    assert rows_by_id[inactive_row["id"]]["upstox_key"] is None
+    assert rows_by_id[inactive_row["id"]]["groww_symbol"] is None

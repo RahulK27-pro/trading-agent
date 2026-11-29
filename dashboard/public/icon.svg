@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#070b14" />
+    </linearGradient>
+    <linearGradient id="pulseGrad" x1="96" y1="360" x2="416" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981" />
+      <stop offset="100%" stop-color="#34d399" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  <rect x="14" y="14" width="484" height="484" rx="98" stroke="#1e293b" stroke-width="8" />
+  <!-- Subtle grid lines -->
+  <line x1="96" y1="176" x2="416" y2="176" stroke="#1e293b" stroke-width="3" stroke-dasharray="8 8" />
+  <line x1="96" y1="256" x2="416" y2="256" stroke="#1e293b" stroke-width="3" stroke-dasharray="8 8" />
+  <line x1="96" y1="336" x2="416" y2="336" stroke="#1e293b" stroke-width="3" stroke-dasharray="8 8" />
+  <!-- Candlesticks -->
+  <line x1="144" y1="264" x2="144" y2="372" stroke="#f43f5e" stroke-width="10" stroke-linecap="round" />
+  <rect x="128" y="288" width="32" height="56" rx="6" fill="#f43f5e" />
+  <line x1="224" y1="208" x2="224" y2="336" stroke="#10b981" stroke-width="10" stroke-linecap="round" />
+  <rect x="208" y="232" width="32" height="72" rx="6" fill="#10b981" />
+  <line x1="304" y1="160" x2="304" y2="288" stroke="#10b981" stroke-width="10" stroke-linecap="round" />
+  <rect x="288" y="184" width="32" height="68" rx="6" fill="#10b981" />
+  <line x1="384" y1="120" x2="384" y2="244" stroke="#34d399" stroke-width="10" stroke-linecap="round" />
+  <rect x="368" y="140" width="32" height="76" rx="6" fill="#34d399" />
+  <!-- Breakout trend line -->
+  <path d="M104 352 L192 292 L268 256 L396 132" stroke="url(#pulseGrad)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="396" cy="132" r="14" fill="#34d399" />
+</svg>
