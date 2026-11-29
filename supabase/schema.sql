@@ -24,6 +24,14 @@ CREATE TABLE IF NOT EXISTS public.watchlist (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Additive upgrade for existing databases (no-op on fresh installs)
+ALTER TABLE public.watchlist
+    ADD COLUMN IF NOT EXISTS next_earnings_date DATE,
+    ADD COLUMN IF NOT EXISTS is_nifty_200 BOOLEAN NOT NULL DEFAULT TRUE,
+    ADD COLUMN IF NOT EXISTS is_asm_gsm BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS freeze_reason TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_watchlist_active
     ON public.watchlist (is_active)
     WHERE is_active = TRUE;
@@ -62,6 +70,15 @@ CREATE TABLE IF NOT EXISTS public.trade_proposals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Additive upgrade for existing databases (no-op on fresh installs)
+ALTER TABLE public.trade_proposals
+    ADD COLUMN IF NOT EXISTS trade_type TEXT NOT NULL DEFAULT 'INTRADAY' CHECK (trade_type IN ('SWING', 'INTRADAY')),
+    ADD COLUMN IF NOT EXISTS product_type TEXT NOT NULL DEFAULT 'MIS' CHECK (product_type IN ('CNC', 'MIS')),
+    ADD COLUMN IF NOT EXISTS strategy_name TEXT,
+    ADD COLUMN IF NOT EXISTS estimated_fees NUMERIC(8, 2) NOT NULL DEFAULT 13.20,
+    ADD COLUMN IF NOT EXISTS net_risk_reward NUMERIC(6, 2),
+    ADD COLUMN IF NOT EXISTS adr_points NUMERIC(10, 2);
+
 CREATE INDEX IF NOT EXISTS idx_trade_proposals_status_expires
     ON public.trade_proposals (status, expires_at DESC);
 
@@ -99,6 +116,16 @@ CREATE TABLE IF NOT EXISTS public.executed_trades (
     executed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     closed_at TIMESTAMPTZ
 );
+
+-- Additive upgrade for existing databases (no-op on fresh installs)
+ALTER TABLE public.executed_trades
+    ADD COLUMN IF NOT EXISTS trade_type TEXT NOT NULL DEFAULT 'INTRADAY' CHECK (trade_type IN ('SWING', 'INTRADAY')),
+    ADD COLUMN IF NOT EXISTS product_type TEXT NOT NULL DEFAULT 'MIS' CHECK (product_type IN ('CNC', 'MIS')),
+    ADD COLUMN IF NOT EXISTS strategy_name TEXT,
+    ADD COLUMN IF NOT EXISTS initial_stop_loss NUMERIC(12, 2),
+    ADD COLUMN IF NOT EXISTS estimated_fees NUMERIC(8, 2) NOT NULL DEFAULT 13.20,
+    ADD COLUMN IF NOT EXISTS breakeven_locked BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS exit_reason TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_executed_trades_status
     ON public.executed_trades (status, executed_at DESC);
