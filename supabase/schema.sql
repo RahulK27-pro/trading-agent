@@ -88,16 +88,22 @@ CREATE INDEX IF NOT EXISTS idx_executed_trades_status
 CREATE INDEX IF NOT EXISTS idx_executed_trades_executed_at
     ON public.executed_trades (executed_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_executed_trades_proposal_id
+    ON public.executed_trades (proposal_id);
+
 -- ============================================================================
 -- 4. Automatic updated_at trigger for watchlist
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.set_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
     NEW.updated_at = NOW();
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS trg_watchlist_updated_at ON public.watchlist;
 CREATE TRIGGER trg_watchlist_updated_at
@@ -136,6 +142,13 @@ CREATE POLICY "executed_trades_anon_read"
     FOR SELECT
     TO anon, authenticated
     USING (true);
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.watchlist TO anon, authenticated, service_role;
+GRANT SELECT ON public.trade_proposals TO anon, authenticated;
+GRANT ALL ON public.trade_proposals TO service_role;
+GRANT SELECT ON public.executed_trades TO anon, authenticated;
+GRANT ALL ON public.executed_trades TO service_role;
 
 -- ============================================================================
 -- 6. Supabase Realtime Publication
