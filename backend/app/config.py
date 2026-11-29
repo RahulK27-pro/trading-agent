@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     supabase_service_key: str = ""
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
 
     telegram_bot_token: str = ""
     telegram_allowed_user_id: int = 0

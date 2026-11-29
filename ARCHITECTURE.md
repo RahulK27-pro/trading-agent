@@ -34,7 +34,7 @@
 | :--- | :--- | :--- |
 | **Agent 1 (Top Model / Architect)** | `ARCHITECTURE.md`, `supabase/schema.sql`, `backend/Dockerfile`, `backend/docker-compose.yml`, `backend/requirements.txt`, `backend/.env.example`, `.gitignore`, `backend/app/models.py`, `backend/app/db.py` | Shared schemas, database DDL/RLS/Realtime, Docker & environment specs, shared Pydantic contracts. |
 | **Agent 2 (Broker & Data)** | `backend/app/broker/*`, `backend/app/scheduler.py` | ISIN mapper, Upstox WS v3 + REST historical/LTP client + candle deque builder, Groww TOTP & order/OCO execution, APScheduler cron jobs. |
-| **Agent 3 (Quant & AI)** | `backend/app/engine/*` | Deterministic `pandas-ta-classic` quant scanner with 15-min cooldown + async multi-agent pipeline (`google-genai` `gemini-2.5-flash` + Python Risk Manager). |
+| **Agent 3 (Quant & AI)** | `backend/app/engine/*` | Deterministic `pandas-ta-classic` quant scanner with 15-min cooldown + async multi-agent pipeline (`google-genai` `gemini-3.5-flash` + Python Risk Manager). |
 | **Agent 4 (Backend & Telegram)** | `backend/app/config.py`, `backend/app/main.py`, `backend/app/notify/*` | Settings loader, FastAPI lifespan + Bearer-authenticated approval endpoints, slippage/expiry/atomic guards, Telegram Bot cards & callbacks. |
 | **Agent 5 (Frontend PWA)** | `dashboard/*` | Dark-mode Next.js App Router PWA, `manifest.json`, Supabase Realtime subscriptions, `/`, `/watchlist`, `/logs`, server-side API proxy for approval calls. |
 
@@ -248,7 +248,7 @@ class Settings(BaseSettings):
     supabase_service_key: str = ""
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
 
     telegram_bot_token: str = ""
     telegram_allowed_user_id: int = 0

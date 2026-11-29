@@ -129,7 +129,13 @@ class MultiAgentPipeline:
         if client is None:
             raise RuntimeError("Gemini client unavailable (missing API key or SDK).")
 
-        model = str(getattr(self.settings, "gemini_model", "gemini-2.5-flash") or "gemini-2.5-flash")
+        primary_model = str(
+            getattr(self.settings, "gemini_model", "gemini-3.5-flash")
+            or "gemini-3.5-flash"
+        )
+        candidate_models = list(
+            dict.fromkeys([primary_model, "gemini-3.5-flash", "gemini-flash-latest"])
+        )
         if genai_types is not None:
             config: Any = genai_types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -142,12 +148,34 @@ class MultiAgentPipeline:
                 "response_schema": schema_cls,
             }
 
-        response = await client.aio.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=config,
-        )
-        return _parse_structured_response(response, schema_cls)
+        last_exc: Exception | None = None
+        for idx, model in enumerate(candidate_models):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=config,
+                )
+                return _parse_structured_response(response, schema_cls)
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc)
+                is_retryable = any(
+                    code in err_str
+                    for code in ("404", "503", "NOT_FOUND", "UNAVAILABLE")
+                )
+                if idx + 1 < len(candidate_models) and is_retryable:
+                    logger.warning(
+                        "Gemini model %s unavailable (%s); falling back to %s.",
+                        model,
+                        err_str[:120],
+                        candidate_models[idx + 1],
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
 
     async def _safe_fetch_historical(
         self,

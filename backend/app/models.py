@@ -68,9 +68,9 @@ class TechnicalPrediction(BaseModel):
     approved: bool
     side: TradeSide
     confidence: float = Field(ge=0.0, le=1.0)
-    entry_price: float = Field(gt=0.0)
-    stop_loss: float = Field(gt=0.0)
-    target_price: float = Field(gt=0.0)
+    entry_price: float = Field(ge=0.01)
+    stop_loss: float = Field(ge=0.01)
+    target_price: float = Field(ge=0.01)
     nifty_trend: Literal["BULLISH", "BEARISH", "SIDEWAYS"]
     setup_quality: Literal["CLEAN_BREAKOUT", "PULLBACK", "FAKEOUT_RISK", "WEAK"]
     summary: str
