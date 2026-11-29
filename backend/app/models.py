@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
+
 from pydantic import BaseModel, Field
 
 
 TradeSide = Literal["BUY", "SELL"]
+TradeTypeStr = Literal["SWING", "INTRADAY"]
+ProductTypeStr = Literal["CNC", "MIS"]
+TradingModeStr = Literal["ACTIVE", "PAUSED", "LOCKED_DAILY"]
 ProposalStatus = Literal[
     "PENDING_APPROVAL",
     "EXECUTING",
@@ -29,6 +33,48 @@ class Candle(BaseModel):
     volume: int = 0
 
 
+class DailyStockStats(BaseModel):
+    """Pre-computed daily indicators cached pre-market or refreshed intraday."""
+
+    symbol: str
+    upstox_key: str
+    ltp: float = 0.0
+    prev_close: float = 0.0
+    adr_pct: float = 0.0
+    adr_points: float = 0.0
+    atr_14: float = 0.0
+    avg_daily_volume_20: int = 0
+    sma_5: float = 0.0
+    sma_10: float = 0.0
+    sma_20: float = 0.0
+    ema_20: float = 0.0
+    sma_50: float = 0.0
+    sma_150: float = 0.0
+    sma_200: float = 0.0
+    high_52w: float = 0.0
+    rsi_2: float = 50.0
+    above_50_dma: bool = False
+    above_200_dma: bool = False
+    computed_at: datetime | None = None
+
+
+class SystemStateRecord(BaseModel):
+    """Persistent operational state and circuit breakers (`public.system_state`)."""
+
+    id: str = "default"
+    trading_mode: TradingModeStr = "ACTIVE"
+    paused_reason: str | None = None
+    account_equity: float = 2000.0
+    peak_equity: float = 2000.0
+    last_close_equity: float = 2000.0
+    daily_realized_pnl: float = 0.0
+    consecutive_losses: int = 0
+    daily_swing_entries: int = 0
+    daily_intraday_entries: int = 0
+    last_trading_date: date | None = None
+    updated_at: datetime | None = None
+
+
 class WatchlistItem(BaseModel):
     """Row from Supabase `watchlist` table."""
 
@@ -40,6 +86,11 @@ class WatchlistItem(BaseModel):
     groww_symbol: str | None = None
     exchange: str = "NSE"
     is_active: bool = True
+    next_earnings_date: date | None = None
+    is_nifty_200: bool = True
+    is_asm_gsm: bool = False
+    is_frozen: bool = False
+    freeze_reason: str | None = None
 
 
 class ScannerTrigger(BaseModel):
@@ -50,6 +101,8 @@ class ScannerTrigger(BaseModel):
     upstox_key: str
     groww_symbol: str | None = None
     side_bias: TradeSide
+    trade_type: TradeTypeStr = "INTRADAY"
+    strategy_name: str = "ORB"
     trigger_price: float
     vwap: float
     ema_9: float
@@ -58,6 +111,14 @@ class ScannerTrigger(BaseModel):
     volume: int
     volume_ma_20: float
     volume_ratio: float
+    rvol: float = 1.0
+    gap_pct: float = 0.0
+    adr_pct: float = 0.0
+    adr_points: float = 0.0
+    atr_14: float = 0.0
+    orh: float | None = None
+    orl: float | None = None
+    is_episodic_pivot: bool = False
     triggered_at: datetime
     reasons: list[str] = Field(default_factory=list)
 
@@ -67,6 +128,8 @@ class TechnicalPrediction(BaseModel):
 
     approved: bool
     side: TradeSide
+    strategy_name: str = "ORB"
+    is_episodic_pivot: bool = False
     confidence: float = Field(ge=0.0, le=1.0)
     entry_price: float = Field(ge=0.01)
     stop_loss: float = Field(ge=0.01)
@@ -84,21 +147,29 @@ class NewsSentimentResult(BaseModel):
     approved: bool
     sentiment: Literal["POSITIVE", "NEUTRAL", "NEGATIVE"]
     risk_flag: Literal["NONE", "EARNINGS_IMMINENT", "ADVERSE_NEWS", "REGULATORY"]
+    days_to_earnings: int | None = None
+    corporate_action_detected: bool = False
+    corporate_action_detail: str | None = None
     headlines: list[str] = Field(default_factory=list)
     summary: str
 
 
 class RiskAssessment(BaseModel):
-    """Output of deterministic Risk Manager checks."""
+    """Output of deterministic Risk & Anti-Loss Manager checks."""
 
     approved: bool
+    trade_type: TradeTypeStr = "INTRADAY"
+    product_type: ProductTypeStr = "MIS"
     quantity: int = Field(ge=0)
     capital_required: float = Field(ge=0.0)
     risk_amount: float = Field(ge=0.0)
     risk_reward: float = Field(ge=0.0)
+    estimated_fees: float = Field(ge=0.0)
+    net_risk_reward: float = Field(ge=0.0)
     available_margin: float = Field(ge=0.0)
     open_positions_count: int = Field(ge=0)
     daily_realized_pnl: float = 0.0
+    consecutive_losses: int = Field(default=0, ge=0)
     rejection_reason: str | None = None
 
 
@@ -120,11 +191,17 @@ class TradeProposalRecord(BaseModel):
     upstox_key: str | None = None
     groww_symbol: str | None = None
     side: TradeSide
+    trade_type: TradeTypeStr = "INTRADAY"
+    product_type: ProductTypeStr = "MIS"
+    strategy_name: str | None = None
     quantity: int
     entry_price: float
     stop_loss: float
     target_price: float
     risk_reward: float
+    estimated_fees: float = 13.20
+    net_risk_reward: float | None = None
+    adr_points: float | None = None
     status: ProposalStatus = "PENDING_APPROVAL"
     rejection_reason: str | None = None
     agent_reasoning: dict[str, Any] = Field(default_factory=dict)
@@ -171,9 +248,13 @@ class HealthResponse(BaseModel):
 
     status: Literal["ok", "degraded"]
     paper_trading: bool
+    trading_mode: TradingModeStr = "ACTIVE"
     market_session_active: bool
     websocket_connected: bool
     scheduler_running: bool
     groww_authenticated: bool
     active_watchlist_count: int
+    daily_realized_pnl: float = 0.0
+    consecutive_losses: int = 0
+    peak_equity: float = 2000.0
     timestamp_ist: str

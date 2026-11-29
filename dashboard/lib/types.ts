@@ -1,5 +1,11 @@
 export type TradeSide = "BUY" | "SELL";
 
+export type TradeType = "SWING" | "INTRADAY";
+
+export type ProductType = "CNC" | "MIS";
+
+export type TradingMode = "ACTIVE" | "PAUSED" | "LOCKED_DAILY";
+
 export type ProposalStatus =
   | "PENDING_APPROVAL"
   | "EXECUTING"
@@ -12,6 +18,21 @@ export type DecidedVia = "TELEGRAM" | "DASHBOARD" | "SCHEDULER" | "API";
 
 export type ExecutedTradeStatus = "OPEN" | "CLOSED" | "CANCELLED" | "FAILED";
 
+export interface SystemStateRow {
+  id: string;
+  trading_mode: TradingMode;
+  paused_reason: string | null;
+  account_equity: number;
+  peak_equity: number;
+  last_close_equity: number;
+  daily_realized_pnl: number;
+  consecutive_losses: number;
+  daily_swing_entries: number;
+  daily_intraday_entries: number;
+  last_trading_date: string | null;
+  updated_at: string;
+}
+
 export interface WatchlistRow {
   id: string;
   symbol: string;
@@ -21,6 +42,11 @@ export interface WatchlistRow {
   groww_symbol: string | null;
   exchange: string;
   is_active: boolean;
+  next_earnings_date?: string | null;
+  is_nifty_200?: boolean;
+  is_asm_gsm?: boolean;
+  is_frozen?: boolean;
+  freeze_reason?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -31,6 +57,8 @@ export interface ScannerReasoning {
   upstox_key?: string;
   groww_symbol?: string;
   side_bias?: TradeSide;
+  trade_type?: TradeType;
+  strategy_name?: string;
   trigger_price?: number;
   vwap?: number;
   ema_9?: number;
@@ -39,6 +67,14 @@ export interface ScannerReasoning {
   volume?: number;
   volume_ma_20?: number;
   volume_ratio?: number;
+  rvol?: number;
+  gap_pct?: number;
+  adr_pct?: number;
+  adr_points?: number;
+  atr_14?: number;
+  orh?: number | null;
+  orl?: number | null;
+  is_episodic_pivot?: boolean;
   triggered_at?: string;
   reasons?: string[];
 }
@@ -46,6 +82,8 @@ export interface ScannerReasoning {
 export interface TechnicalReasoning {
   approved?: boolean;
   side?: TradeSide;
+  strategy_name?: string;
+  is_episodic_pivot?: boolean;
   confidence?: number;
   entry_price?: number;
   stop_loss?: number;
@@ -61,19 +99,27 @@ export interface NewsReasoning {
   approved?: boolean;
   sentiment?: string;
   risk_flag?: string;
+  days_to_earnings?: number | null;
+  corporate_action_detected?: boolean;
+  corporate_action_detail?: string | null;
   headlines?: string[];
   summary?: string;
 }
 
 export interface RiskReasoning {
   approved?: boolean;
+  trade_type?: TradeType;
+  product_type?: ProductType;
   quantity?: number;
   capital_required?: number;
   risk_amount?: number;
   risk_reward?: number;
+  estimated_fees?: number;
+  net_risk_reward?: number;
   available_margin?: number;
   open_positions_count?: number;
   daily_realized_pnl?: number;
+  consecutive_losses?: number;
   rejection_reason?: string | null;
 }
 
@@ -92,11 +138,17 @@ export interface TradeProposalRow {
   upstox_key: string | null;
   groww_symbol: string | null;
   side: TradeSide;
+  trade_type?: TradeType;
+  product_type?: ProductType;
+  strategy_name?: string | null;
   quantity: number;
   entry_price: number;
   stop_loss: number;
   target_price: number;
   risk_reward: number;
+  estimated_fees?: number;
+  net_risk_reward?: number | null;
+  adr_points?: number | null;
   status: ProposalStatus;
   rejection_reason: string | null;
   agent_reasoning: AgentReasoning;
@@ -112,11 +164,18 @@ export interface ExecutedTradeRow {
   symbol: string;
   groww_symbol: string | null;
   side: TradeSide;
+  trade_type?: TradeType;
+  product_type?: ProductType;
+  strategy_name?: string | null;
   quantity: number;
   entry_price: number;
   exit_price: number | null;
   stop_loss: number;
+  initial_stop_loss?: number | null;
   target_price: number;
+  estimated_fees?: number;
+  breakeven_locked?: boolean;
+  exit_reason?: string | null;
   is_paper_trade: boolean;
   groww_order_id: string | null;
   gtt_order_id: string | null;
@@ -132,11 +191,15 @@ export interface BackendHealth {
   offline?: boolean;
   status?: string;
   paper_trading?: boolean;
+  trading_mode?: TradingMode;
   market_session_active?: boolean;
   websocket_connected?: boolean;
   scheduler_running?: boolean;
   groww_authenticated?: boolean;
   active_watchlist_count?: number;
+  daily_realized_pnl?: number;
+  consecutive_losses?: number;
+  peak_equity?: number;
   timestamp_ist?: string;
   error?: string;
 }

@@ -3,6 +3,7 @@ uvicorn[standard]>=0.32.0,<1.0.0
 apscheduler>=3.10.4,<4.0.0
 supabase>=2.10.0,<3.0.0
 pyotp>=2.9.0,<3.0.0
+pytz>=2024.1
 pandas>=2.2.0,<3.0.0
 pandas-ta-classic>=0.9.0
 python-telegram-bot>=21.7,<22.0

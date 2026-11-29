@@ -9,7 +9,7 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,16 +24,26 @@ _BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
+from app.broker.groww_exec import GrowwExecutor  # noqa: E402
 from app.broker.symbol_sync import (  # noqa: E402
     GROWW_INSTRUMENTS_URL,
     UPSTOX_INSTRUMENTS_URL,
     sync_watchlist_symbols,
 )
+from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager  # noqa: E402
 from app.config import Settings  # noqa: E402
-from app.db import IST, now_utc, set_supabase_client  # noqa: E402
+from app.db import IST, now_ist, now_utc, set_supabase_client  # noqa: E402
+from app.engine.classifier import (  # noqa: E402
+    AntiLossGuard,
+    MarketSnapshot,
+    RiskConfig,
+    TradeClassifier,
+    TradeType,
+)
 from app.main import create_app, process_proposal_decision  # noqa: E402
 from app.models import (  # noqa: E402
     Candle,
+    DailyStockStats,
     NewsSentimentResult,
     TechnicalPrediction,
 )
@@ -79,7 +89,7 @@ class MockSupabaseResponse:
 
 
 class MockQueryBuilder:
-    """Fluent query builder supporting select, insert, update, eq, gte, and execute."""
+    """Fluent query builder supporting select, insert, update, eq, neq, gte, order, limit, and execute."""
 
     def __init__(self, store: MockSupabaseClient, table_name: str) -> None:
         self._store = store
@@ -89,6 +99,8 @@ class MockQueryBuilder:
         self._count_mode: str | None = None
         self._payload: Any = None
         self._filters: list[tuple[str, str, Any]] = []
+        self._order_by: tuple[str, bool] | None = None
+        self._limit_count: int | None = None
 
     def select(
         self, columns: str = "*", count: str | None = None
@@ -114,14 +126,28 @@ class MockQueryBuilder:
         self._filters.append(("eq", column, value))
         return self
 
+    def neq(self, column: str, value: Any) -> MockQueryBuilder:
+        self._filters.append(("neq", column, value))
+        return self
+
     def gte(self, column: str, value: Any) -> MockQueryBuilder:
         self._filters.append(("gte", column, value))
+        return self
+
+    def order(self, column: str, desc: bool = False) -> MockQueryBuilder:
+        self._order_by = (column, desc)
+        return self
+
+    def limit(self, count: int) -> MockQueryBuilder:
+        self._limit_count = count
         return self
 
     def _matches(self, row: dict[str, Any]) -> bool:
         for op, col, expected in self._filters:
             actual = row.get(col)
             if op == "eq" and actual != expected:
+                return False
+            if op == "neq" and actual == expected:
                 return False
             if op == "gte" and not _compare_gte(actual, expected):
                 return False
@@ -142,10 +168,27 @@ class MockSupabaseClient:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        now_iso = datetime.now(timezone.utc).isoformat()
         self.tables: dict[str, list[dict[str, Any]]] = {
             "watchlist": [],
             "trade_proposals": [],
             "executed_trades": [],
+            "system_state": [
+                {
+                    "id": "default",
+                    "trading_mode": "ACTIVE",
+                    "paused_reason": None,
+                    "account_equity": 2000.0,
+                    "peak_equity": 2000.0,
+                    "last_close_equity": 2000.0,
+                    "daily_realized_pnl": 0.0,
+                    "consecutive_losses": 0,
+                    "daily_swing_entries": 0,
+                    "daily_intraday_entries": 0,
+                    "last_trading_date": None,
+                    "updated_at": now_iso,
+                }
+            ],
         }
 
     def table(self, name: str) -> MockQueryBuilder:
@@ -164,6 +207,9 @@ class MockSupabaseClient:
         if table_name == "watchlist":
             row.setdefault("exchange", "NSE")
             row.setdefault("is_active", True)
+            row.setdefault("is_nifty_200", True)
+            row.setdefault("is_asm_gsm", False)
+            row.setdefault("is_frozen", False)
             row.setdefault("created_at", now_iso)
             row.setdefault("updated_at", now_iso)
         elif table_name == "trade_proposals":
@@ -174,8 +220,11 @@ class MockSupabaseClient:
             row.setdefault("is_paper_trade", True)
             row.setdefault("status", "OPEN")
             row.setdefault("pnl", 0.0)
+            row.setdefault("breakeven_locked", False)
             row.setdefault("metadata", {})
             row.setdefault("executed_at", now_iso)
+        elif table_name == "system_state":
+            row.setdefault("updated_at", now_iso)
         else:
             row.setdefault("created_at", now_iso)
 
@@ -204,14 +253,25 @@ class MockSupabaseClient:
                 for row in rows:
                     if query._matches(row):
                         row.update(copy.deepcopy(query._payload))
-                        if query._table_name == "watchlist":
+                        if query._table_name in ("watchlist", "system_state"):
                             row["updated_at"] = now_iso
                         updated.append(copy.deepcopy(row))
                 return MockSupabaseResponse(data=updated)
 
             matched = [row for row in rows if query._matches(row)]
-            projected = [query._project_row(row) for row in matched]
             count = len(matched) if query._count_mode == "exact" else None
+
+            if query._order_by is not None:
+                order_col, desc = query._order_by
+                non_null = [r for r in matched if r.get(order_col) is not None]
+                nulls = [r for r in matched if r.get(order_col) is None]
+                non_null.sort(key=lambda r: r[order_col], reverse=desc)
+                matched = non_null + nulls
+
+            if query._limit_count is not None:
+                matched = matched[: max(0, query._limit_count)]
+
+            projected = [query._project_row(row) for row in matched]
             return MockSupabaseResponse(data=projected, count=count)
 
 
@@ -309,7 +369,7 @@ def _make_settings(**overrides: Any) -> Settings:
 
 
 def _seed_reliance_watchlist(sb: MockSupabaseClient) -> dict[str, Any]:
-    """Insert an active RELIANCE row into MockSupabase `watchlist`."""
+    """Insert an active Nifty 200 RELIANCE row into MockSupabase `watchlist`."""
     res = (
         sb.table("watchlist")
         .insert(
@@ -321,6 +381,9 @@ def _seed_reliance_watchlist(sb: MockSupabaseClient) -> dict[str, Any]:
                 "groww_symbol": "NSE-RELIANCE",
                 "exchange": "NSE",
                 "is_active": True,
+                "is_nifty_200": True,
+                "is_asm_gsm": False,
+                "is_frozen": False,
             }
         )
         .execute()
@@ -331,9 +394,9 @@ def _seed_reliance_watchlist(sb: MockSupabaseClient) -> dict[str, Any]:
 def _seed_pending_proposal(
     sb: MockSupabaseClient,
     *,
-    entry_price: float = 1300.0,
-    stop_loss: float = 1290.0,
-    target_price: float = 1325.0,
+    entry_price: float = 504.0,
+    stop_loss: float = 496.0,
+    target_price: float = 530.0,
     expires_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Insert a `PENDING_APPROVAL` trade proposal into MockSupabase."""
@@ -347,17 +410,23 @@ def _seed_pending_proposal(
                 "upstox_key": "NSE_EQ|INE002A01018",
                 "groww_symbol": "NSE-RELIANCE",
                 "side": "BUY",
+                "trade_type": "INTRADAY",
+                "product_type": "MIS",
+                "strategy_name": "ORB",
                 "quantity": 7,
                 "entry_price": entry_price,
                 "stop_loss": stop_loss,
                 "target_price": target_price,
-                "risk_reward": 2.5,
+                "risk_reward": 3.25,
+                "estimated_fees": 13.20,
+                "net_risk_reward": 2.44,
+                "adr_points": 12.5,
                 "status": "PENDING_APPROVAL",
                 "agent_reasoning": {
-                    "scanner": {"symbol": "RELIANCE"},
-                    "technical": {"summary": "Clean breakout"},
+                    "scanner": {"symbol": "RELIANCE", "strategy_name": "ORB"},
+                    "technical": {"summary": "Clean ORB breakout", "strategy_name": "ORB"},
                     "news": {"summary": "Neutral"},
-                    "risk": {"approved": True, "quantity": 7},
+                    "risk": {"approved": True, "quantity": 7, "net_risk_reward": 2.44},
                 },
                 "expires_at": exp.isoformat(),
             }
@@ -367,18 +436,68 @@ def _seed_pending_proposal(
     return res.data[0]
 
 
+def _seed_rulebook_market_context(upstox_feed: UpstoxFeedManager) -> None:
+    """Seed Nifty 50 bullish regime and RELIANCE ₹500 DailyStockStats."""
+    upstox_feed.seed_daily_stats(
+        "NSE_EQ|INE002A01018",
+        DailyStockStats(
+            symbol="RELIANCE",
+            upstox_key="NSE_EQ|INE002A01018",
+            ltp=500.0,
+            prev_close=498.0,
+            adr_pct=2.5,
+            adr_points=12.5,
+            atr_14=11.0,
+            avg_daily_volume_20=1_200_000,
+            sma_50=480.0,
+            sma_200=460.0,
+            above_50_dma=True,
+            above_200_dma=True,
+        ),
+    )
+
+    nifty_base = datetime(2026, 9, 15, 9, 15, 0, tzinfo=IST)
+    nifty_candles = [
+        Candle(
+            timestamp=nifty_base + timedelta(days=idx),
+            open=24000.0 + idx * 10.0,
+            high=24050.0 + idx * 10.0,
+            low=23980.0 + idx * 10.0,
+            close=24030.0 + idx * 10.0,
+            volume=0,
+        )
+        for idx in range(55)
+    ]
+    upstox_feed._daily_candles[NIFTY_50_KEY] = nifty_candles
+    upstox_feed.seed_daily_stats(
+        NIFTY_50_KEY,
+        DailyStockStats(
+            symbol="NIFTY50",
+            upstox_key=NIFTY_50_KEY,
+            ltp=24570.0,
+            prev_close=24560.0,
+            ema_20=24450.0,
+            sma_50=24300.0,
+        ),
+    )
+
+
 def _build_breakout_sequence() -> list[Candle]:
-    """Build 24 baseline 1m candles + 1 strong bullish breakout candle on bar 25."""
-    base_ts = datetime(2026, 11, 29, 9, 30, 0, tzinfo=IST)
+    """Build 24 baseline 1m candles (09:11-09:34 IST, ORH=502.0, ORL=496.0) + 09:35 ORB bar."""
+    base_ts = datetime(2026, 11, 30, 9, 11, 0, tzinfo=IST)
     candles: list[Candle] = []
 
-    price = 1290.0
+    price = 498.0
     for idx in range(24):
         open_p = round(price, 2)
-        price += 0.6 if idx % 2 == 0 else -0.45
+        price += 0.4 if idx % 2 == 0 else -0.3
         close_p = round(price, 2)
         high_p = round(max(open_p, close_p) + 0.3, 2)
         low_p = round(min(open_p, close_p) - 0.3, 2)
+        if idx == 4:  # 09:15 IST defines ORL=496.0
+            low_p = 496.0
+        if idx == 10:  # 09:21 IST defines ORH=502.0
+            high_p = 502.0
         candles.append(
             Candle(
                 timestamp=base_ts + timedelta(minutes=idx),
@@ -390,18 +509,28 @@ def _build_breakout_sequence() -> list[Candle]:
             )
         )
 
-    # Bar 25: strong volume spike (4.17x MA20) + close above VWAP, EMA9 > EMA21, RSI ~67-72.
+    # Bar 25 (09:35 IST weekday): strong ORB breakout above ORH=502.0 and VWAP on 4.17x MA20 volume.
     candles.append(
         Candle(
-            timestamp=base_ts + timedelta(minutes=24),
-            open=1292.0,
-            high=1296.5,
-            low=1291.8,
-            close=1296.0,
+            timestamp=datetime(2026, 11, 30, 9, 35, 0, tzinfo=IST),
+            open=500.5,
+            high=504.5,
+            low=500.2,
+            close=504.0,
             volume=50_000,
         )
     )
     return candles
+
+
+def _make_telegram_command_update(*, user_id: int) -> tuple[SimpleNamespace, SimpleNamespace]:
+    """Construct a lightweight Telegram `Update` and mock message for command handlers."""
+    message = SimpleNamespace(reply_text=AsyncMock())
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        effective_message=message,
+    )
+    return update, message
 
 
 def _make_mock_gemini_client(
@@ -483,12 +612,209 @@ def fake_ptb_app(monkeypatch: pytest.MonkeyPatch) -> FakePTBApplication:
 # ---------------------------------------------------------------------------
 
 
+def test_classifier_windows_and_gap_and_go() -> None:
+    """Gate 1 classifier enforces IST windows, Gap-and-Go exception, Swing priority, and universe."""
+    classifier = TradeClassifier(RiskConfig())
+
+    def _snap(**overrides: Any) -> MarketSnapshot:
+        base = {
+            "symbol": "SBIN",
+            "ltp": 500.0,
+            "adr_pct": 2.5,
+            "avg_daily_volume": 1_000_000,
+            "rvol": 2.5,
+            "above_50_dma": True,
+            "above_200_dma": True,
+            "nifty_above_20_ema": True,
+            "nifty_above_50_ema": True,
+            "days_to_earnings": 10,
+            "is_gap_and_go_candidate": False,
+            "gap_pct": 0.0,
+        }
+        base.update(overrides)
+        return MarketSnapshot(**base)
+
+    # 09:20 IST always blocked even for Gap-and-Go
+    res_0920 = classifier.classify(
+        _snap(gap_pct=3.5, is_gap_and_go_candidate=True),
+        current_time=time(9, 20),
+    )
+    assert res_0920.trade_type == TradeType.IGNORE
+
+    # 09:27 IST: IGNORE for normal stock, INTRADAY for Gap-and-Go (2%-5% gap)
+    assert classifier.classify(_snap(), current_time=time(9, 27)).trade_type == TradeType.IGNORE
+    res_gap_0927 = classifier.classify(
+        _snap(gap_pct=3.5, is_gap_and_go_candidate=True),
+        current_time=time(9, 27),
+    )
+    assert res_gap_0927.trade_type == TradeType.INTRADAY
+    assert res_gap_0927.max_qty == 7
+
+    # 09:40 IST: prioritizes SWING when bullish macro/stock & ADR >= 3% & earnings > 3d
+    res_swing = classifier.classify(
+        _snap(adr_pct=3.5, days_to_earnings=10),
+        current_time=time(9, 40),
+    )
+    assert res_swing.trade_type == TradeType.SWING
+    assert res_swing.max_qty == 3
+
+    # Falls back to INTRADAY if earnings within 3 days or Nifty < 20 EMA
+    res_earnings_fallback = classifier.classify(
+        _snap(adr_pct=3.5, days_to_earnings=2),
+        current_time=time(9, 40),
+    )
+    assert res_earnings_fallback.trade_type == TradeType.INTRADAY
+
+    res_regime_fallback = classifier.classify(
+        _snap(adr_pct=3.5, days_to_earnings=10, nifty_above_20_ema=False),
+        current_time=time(9, 40),
+    )
+    assert res_regime_fallback.trade_type == TradeType.INTRADAY
+
+    # 12:30 IST lunch dead zone & 14:40 IST post-cutoff return IGNORE
+    assert classifier.classify(_snap(), current_time=time(12, 30)).trade_type == TradeType.IGNORE
+    assert classifier.classify(_snap(), current_time=time(14, 40)).trade_type == TradeType.IGNORE
+
+    # Price outside ₹100–₹1,850 or volume < 5,00,000 returns IGNORE
+    assert classifier.classify(_snap(ltp=95.0), current_time=time(9, 40)).trade_type == TradeType.IGNORE
+    assert classifier.classify(_snap(ltp=1900.0), current_time=time(9, 40)).trade_type == TradeType.IGNORE
+    assert (
+        classifier.classify(_snap(avg_daily_volume=450_000), current_time=time(9, 40)).trade_type
+        == TradeType.IGNORE
+    )
+
+
+def test_anti_loss_guard_rules() -> None:
+    """Gate 3 AntiLossGuard enforces ADR/ATR stop caps, fee drag, net R:R, and circuit breakers."""
+    guard = AntiLossGuard(RiskConfig())
+
+    # 1x ADR stop filter (15 > 12 rejected for standard, <= 1.5*12=18 allowed for EP)
+    ok, reason, _ = guard.validate_proposal(
+        TradeType.SWING,
+        entry=500.0,
+        stop_loss=485.0,
+        target=590.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+        is_episodic_pivot=False,
+    )
+    assert not ok
+    assert "1.0x adr" in reason.lower()
+
+    ok_ep, _, qty_ep = guard.validate_proposal(
+        TradeType.SWING,
+        entry=500.0,
+        stop_loss=485.0,
+        target=590.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+        is_episodic_pivot=True,
+    )
+    assert ok_ep
+    assert qty_ep == 3
+
+    # Fee drag > 20% rejected (MIS fee 13.20 / gross 56.0 = 23.57%)
+    ok_fee, reason_fee, _ = guard.validate_proposal(
+        TradeType.INTRADAY,
+        entry=500.0,
+        stop_loss=492.0,
+        target=508.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+    )
+    assert not ok_fee
+    assert "fee drag" in reason_fee.lower()
+
+    # Net R:R < 2.0 (MIS) and < 2.5 (CNC) rejected
+    ok_mis_rr, reason_mis_rr, _ = guard.validate_proposal(
+        TradeType.INTRADAY,
+        entry=500.0,
+        stop_loss=492.0,
+        target=521.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+    )
+    assert not ok_mis_rr
+    assert "2.0" in reason_mis_rr
+
+    ok_cnc_rr, reason_cnc_rr, _ = guard.validate_proposal(
+        TradeType.SWING,
+        entry=500.0,
+        stop_loss=490.0,
+        target=568.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+    )
+    assert not ok_cnc_rr
+    assert "2.5" in reason_cnc_rr
+
+    # Valid ₹500 MIS trade: entry=500.0, sl=492.0, target=530.0, adr_points=12.0 -> qty=7, net R:R >= 2.0
+    ok_valid, _, qty_valid = guard.validate_proposal(
+        TradeType.INTRADAY,
+        entry=500.0,
+        stop_loss=492.0,
+        target=530.0,
+        adr_points=12.0,
+        daily_realized_loss=0.0,
+        consecutive_losses=0,
+        open_positions=0,
+        peak_equity=2000.0,
+        current_equity=2000.0,
+    )
+    assert ok_valid
+    assert qty_valid == 7
+    metrics = guard.compute_metrics(TradeType.INTRADAY, 500.0, 492.0, 530.0, qty_valid)
+    assert metrics["fee"] == 13.20
+    assert metrics["net_rr"] >= 2.0
+
+    # Circuit breakers: daily loss >= ₹100, consecutive losses >= 2, max open positions >= 1, -15% drawdown
+    ok_loss, _, _ = guard.validate_proposal(
+        TradeType.INTRADAY, 500.0, 492.0, 530.0, 12.0, 100.0, 0, 0
+    )
+    assert not ok_loss
+
+    ok_consec, _, _ = guard.validate_proposal(
+        TradeType.INTRADAY, 500.0, 492.0, 530.0, 12.0, 0.0, 2, 0
+    )
+    assert not ok_consec
+
+    ok_open, _, _ = guard.validate_proposal(
+        TradeType.INTRADAY, 500.0, 492.0, 530.0, 12.0, 0.0, 0, 1
+    )
+    assert not ok_open
+
+    ok_dd, reason_dd, _ = guard.validate_proposal(
+        TradeType.INTRADAY,
+        500.0,
+        492.0,
+        530.0,
+        12.0,
+        0.0,
+        0,
+        0,
+        peak_equity=2000.0,
+        current_equity=1700.0,
+    )
+    assert not ok_dd
+    assert "drawdown" in reason_dd.lower()
+
+
 @pytest.mark.asyncio
 async def test_end_to_end_paper_breakout_to_telegram_and_approve(
     monkeypatch: pytest.MonkeyPatch,
     fake_ptb_app: FakePTBApplication,
 ) -> None:
-    """Full paper breakout flow: candle -> scanner -> Gemini -> Telegram -> approve -> 409 dup."""
+    """Full paper ORB breakout flow: candle -> scanner -> Gemini -> Telegram -> approve -> 409 dup."""
     settings = _make_settings(
         paper_trading=True,
         api_bearer_token="test-secret",
@@ -504,15 +830,16 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
     tech_prediction = TechnicalPrediction(
         approved=True,
         side="BUY",
-        confidence=0.86,
-        entry_price=1296.0,
-        stop_loss=1286.0,
-        target_price=1320.0,
+        strategy_name="ORB",
+        confidence=0.88,
+        entry_price=504.0,
+        stop_loss=496.0,
+        target_price=530.0,
         nifty_trend="BULLISH",
         setup_quality="CLEAN_BREAKOUT",
-        summary="Strong 1m volume breakout above VWAP with bullish EMA alignment.",
-        support_level=1286.0,
-        resistance_level=1322.0,
+        summary="Clean 09:35 ORB breakout above ORH 502.0 and VWAP on 4x volume.",
+        support_level=496.0,
+        resistance_level=530.0,
     )
     news_result = NewsSentimentResult(
         approved=True,
@@ -529,17 +856,29 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
 
     async with app.router.lifespan_context(app):
         app.state.pipeline._gemini_client = gemini_client
+        _seed_rulebook_market_context(app.state.upstox_feed)
         monkeypatch.setattr(
             app.state.pipeline,
             "_fetch_stock_headlines",
             AsyncMock(return_value=["Reliance Retail expands store network in Q3"]),
         )
 
-        # Inject 24 baseline 1m candles + 1 strong bullish breakout candle
+        # Inject 24 baseline 1m candles + 1 strong 09:35 ORB breakout candle
         for candle in _build_breakout_sequence():
             await app.state.upstox_feed.inject_closed_candle(
                 "NSE_EQ|INE002A01018", candle
             )
+
+        assert app.state.upstox_feed.get_opening_range("NSE_EQ|INE002A01018") == (
+            502.0,
+            496.0,
+        )
+        assert (
+            app.state.upstox_feed.get_intraday_rvol(
+                "NSE_EQ|INE002A01018", datetime(2026, 11, 30, 9, 35, 0, tzinfo=IST)
+            )
+            >= 2.5
+        )
 
         # 1. Proposal persisted in MockSupabase
         proposals = sb.tables["trade_proposals"]
@@ -549,12 +888,17 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert proposal["status"] == "PENDING_APPROVAL"
         assert proposal["symbol"] == "RELIANCE"
         assert proposal["side"] == "BUY"
-        assert proposal["quantity"] > 0
-        assert proposal["risk_reward"] >= 2.0
+        assert proposal["trade_type"] == "INTRADAY"
+        assert proposal["product_type"] == "MIS"
+        assert proposal["strategy_name"] == "ORB"
+        assert proposal["quantity"] == 7
+        assert proposal["estimated_fees"] == 13.2
+        assert proposal["net_risk_reward"] >= 2.0
 
         reasoning = proposal["agent_reasoning"]
         assert set(reasoning.keys()) == {"scanner", "technical", "news", "risk"}
         assert reasoning["scanner"]["symbol"] == "RELIANCE"
+        assert reasoning["scanner"]["strategy_name"] == "ORB"
         assert reasoning["technical"]["setup_quality"] == "CLEAN_BREAKOUT"
         assert reasoning["news"]["risk_flag"] == "NONE"
         assert reasoning["risk"]["approved"] is True
@@ -564,21 +908,24 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert expires_at > now_utc()
         assert generate_mock.await_count == 2
 
-        # 2. TelegramNotifier sent interactive card with approve:{id} / reject:{id}
+        # 2. TelegramNotifier sent interactive card with INTRADAY, MIS, ORB, and approve/reject buttons
         assert len(fake_ptb_app.bot.sent_messages) == 1
         sent_card = fake_ptb_app.bot.sent_messages[0]
         assert sent_card["chat_id"] == 999001
+        assert "INTRADAY" in sent_card["text"]
+        assert "MIS" in sent_card["text"]
+        assert "ORB" in sent_card["text"]
         button_row = sent_card["reply_markup"].inline_keyboard[0]
         callback_datas = [btn.callback_data for btn in button_row]
         assert callback_datas == [f"approve:{proposal_id}", f"reject:{proposal_id}"]
 
         # 3. Cooldown blocks immediate second breakout candle 1 minute later
         second_breakout = Candle(
-            timestamp=datetime(2026, 11, 29, 9, 55, 0, tzinfo=IST),
-            open=1296.0,
-            high=1298.5,
-            low=1295.8,
-            close=1298.0,
+            timestamp=datetime(2026, 11, 30, 9, 36, 0, tzinfo=IST),
+            open=504.0,
+            high=505.5,
+            low=503.8,
+            close=505.0,
             volume=60_000,
         )
         await app.state.upstox_feed.inject_closed_candle(
@@ -600,7 +947,7 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert sb.tables["trade_proposals"][0]["status"] == "PENDING_APPROVAL"
         assert len(sb.tables["executed_trades"]) == 0
 
-        # 5. Authorized Telegram callback approves proposal and records paper trade
+        # 5. Authorized Telegram callback approves proposal and records paper MIS ORB trade
         auth_update, auth_query = _make_telegram_callback_update(
             user_id=999001,
             data=f"approve:{proposal_id}",
@@ -616,14 +963,17 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert len(executed) == 1
         assert executed[0]["proposal_id"] == proposal_id
         assert executed[0]["is_paper_trade"] is True
+        assert executed[0]["product_type"] == "MIS"
+        assert executed[0]["strategy_name"] == "ORB"
         assert str(executed[0]["groww_order_id"]).startswith("PAPER-")
         assert executed[0]["status"] == "OPEN"
+        assert sb.tables["system_state"][0]["daily_intraday_entries"] == 1
 
         auth_query.edit_message_text.assert_awaited_once()
         edited_text = auth_query.edit_message_text.await_args.kwargs["text"]
         assert "APPROVED" in edited_text
 
-        # Direct call check for process_proposal_decision atomic guard & duplicate API approve -> 409
+        # Duplicate API approve -> 409
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
@@ -647,17 +997,145 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert getattr(exc_info.value, "status_code", None) == 409
 
 
+@pytest.mark.asyncio
+async def test_scheduler_1505_square_off_and_breakeven_lock() -> None:
+    """Scheduler locks breakeven at +1.5R and auto-squares off MIS trades at 15:05 IST."""
+    settings = _make_settings(paper_trading=True)
+    sb = MockSupabaseClient()
+    _seed_reliance_watchlist(sb)
+
+    sb.table("executed_trades").insert(
+        {
+            "symbol": "RELIANCE",
+            "upstox_key": "NSE_EQ|INE002A01018",
+            "groww_symbol": "NSE-RELIANCE",
+            "side": "BUY",
+            "trade_type": "INTRADAY",
+            "product_type": "MIS",
+            "strategy_name": "ORB",
+            "quantity": 7,
+            "entry_price": 500.0,
+            "stop_loss": 493.0,
+            "initial_stop_loss": 493.0,
+            "target_price": 525.0,
+            "estimated_fees": 13.20,
+            "breakeven_locked": False,
+            "is_paper_trade": True,
+            "status": "OPEN",
+            "executed_at": now_utc().isoformat(),
+        }
+    ).execute()
+
+    upstox_feed = UpstoxFeedManager(settings)
+    upstox_feed._latest_ltp["NSE_EQ|INE002A01018"] = 511.0
+    upstox_feed._latest_ltp_ts["NSE_EQ|INE002A01018"] = now_ist()
+
+    groww_exec = GrowwExecutor(settings, supabase_client=sb)
+    notifications: list[str] = []
+
+    async def _capture_notify(msg: str) -> None:
+        notifications.append(msg)
+
+    scheduler = MarketScheduler(
+        settings,
+        upstox_feed,
+        groww_exec,
+        supabase_client=sb,
+        on_status_notify=_capture_notify,
+    )
+
+    # +1.5R reached: (511 - 500) = 11.0 >= 1.5 * (500 - 493) = 10.5 -> SL moved to 500 + 13.20/7 = 501.89
+    await scheduler.monitor_open_positions()
+    trade = sb.tables["executed_trades"][0]
+    assert trade["breakeven_locked"] is True
+    assert trade["stop_loss"] == 501.89
+    assert trade["status"] == "OPEN"
+
+    # 15:05 IST auto square-off closes MIS position and books positive daily PnL
+    await scheduler.mis_auto_square_off()
+    closed_trade = sb.tables["executed_trades"][0]
+    assert closed_trade["status"] == "CLOSED"
+    assert closed_trade["exit_reason"] == "EOD_1505_AUTO_SQUAREOFF"
+    assert closed_trade["pnl"] == 63.8
+    assert sb.tables["system_state"][0]["daily_realized_pnl"] > 0
+    assert any("15:05 MIS Auto Square-Off" in msg for msg in notifications)
+
+
+@pytest.mark.asyncio
+async def test_api_system_pause_resume_and_telegram_commands(
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """System pause/resume endpoints enforce Bearer auth, update /api/health, and work via Telegram."""
+    settings = _make_settings(
+        paper_trading=True,
+        api_bearer_token="test-secret",
+        telegram_bot_token="123:abc",
+        telegram_allowed_user_id=999001,
+    )
+    sb = MockSupabaseClient()
+    app = create_app(settings=settings, supabase_client=sb)
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            unauth_pause = await client.post("/api/system/pause")
+            assert unauth_pause.status_code == 401
+
+            pause_resp = await client.post(
+                "/api/system/pause",
+                headers={"Authorization": "Bearer test-secret"},
+                json={"reason": "Manual risk check"},
+            )
+            assert pause_resp.status_code == 200
+            assert pause_resp.json()["trading_mode"] == "PAUSED"
+            assert sb.tables["system_state"][0]["trading_mode"] == "PAUSED"
+
+            health_paused = await client.get("/api/health")
+            assert health_paused.status_code == 200
+            assert health_paused.json()["trading_mode"] == "PAUSED"
+
+            resume_resp = await client.post(
+                "/api/system/resume",
+                headers={"Authorization": "Bearer test-secret"},
+            )
+            assert resume_resp.status_code == 200
+            assert resume_resp.json()["trading_mode"] == "ACTIVE"
+            assert sb.tables["system_state"][0]["trading_mode"] == "ACTIVE"
+
+        # Verify Telegram /pause, /status, /resume commands
+        unauth_upd, unauth_msg = _make_telegram_command_update(user_id=111111)
+        await app.state.notifier._handle_pause_command(unauth_upd, None)
+        unauth_msg.reply_text.assert_awaited_once_with("Unauthorized user")
+        assert sb.tables["system_state"][0]["trading_mode"] == "ACTIVE"
+
+        auth_pause_upd, auth_pause_msg = _make_telegram_command_update(user_id=999001)
+        await app.state.notifier._handle_pause_command(auth_pause_upd, None)
+        assert sb.tables["system_state"][0]["trading_mode"] == "PAUSED"
+        assert "PAUSED" in auth_pause_msg.reply_text.await_args.args[0]
+
+        auth_status_upd, auth_status_msg = _make_telegram_command_update(user_id=999001)
+        await app.state.notifier._handle_status_command(auth_status_upd, None)
+        assert "PAUSED" in auth_status_msg.reply_text.await_args.args[0]
+
+        auth_resume_upd, auth_resume_msg = _make_telegram_command_update(user_id=999001)
+        await app.state.notifier._handle_resume_command(auth_resume_upd, None)
+        assert sb.tables["system_state"][0]["trading_mode"] == "ACTIVE"
+        assert "ACTIVE" in auth_resume_msg.reply_text.await_args.args[0]
+
+
 def test_api_approve_slippage_guard_aborts(fake_ptb_app: FakePTBApplication) -> None:
     """Approval aborts with 409 and marks FAILED when live LTP exceeds max_slippage_pct."""
     settings = _make_settings(max_slippage_pct=0.5, api_bearer_token="test-secret")
     sb = MockSupabaseClient()
-    proposal = _seed_pending_proposal(sb, entry_price=1300.0)
+    proposal = _seed_pending_proposal(sb, entry_price=504.0)
     proposal_id = proposal["id"]
 
     app = create_app(settings=settings, supabase_client=sb)
     with TestClient(app) as client:
-        # Inject LTP 1315.0 (~1.15% slippage > 0.5% threshold)
-        app.state.upstox_feed._latest_ltp["NSE_EQ|INE002A01018"] = 1315.0
+        # Inject LTP 512.0 (~1.59% slippage > 0.5% threshold)
+        app.state.upstox_feed._latest_ltp["NSE_EQ|INE002A01018"] = 512.0
 
         resp = client.post(
             f"/api/proposals/{proposal_id}/approve",

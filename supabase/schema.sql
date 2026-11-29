@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS public.watchlist (
     groww_symbol TEXT,
     exchange TEXT NOT NULL DEFAULT 'NSE',
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    next_earnings_date DATE,
+    is_nifty_200 BOOLEAN NOT NULL DEFAULT TRUE,
+    is_asm_gsm BOOLEAN NOT NULL DEFAULT FALSE,
+    is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    freeze_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -36,11 +41,17 @@ CREATE TABLE IF NOT EXISTS public.trade_proposals (
     upstox_key TEXT,
     groww_symbol TEXT,
     side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    trade_type TEXT NOT NULL DEFAULT 'INTRADAY' CHECK (trade_type IN ('SWING', 'INTRADAY')),
+    product_type TEXT NOT NULL DEFAULT 'MIS' CHECK (product_type IN ('CNC', 'MIS')),
+    strategy_name TEXT,
     quantity INTEGER NOT NULL CHECK (quantity > 0),
     entry_price NUMERIC(12, 2) NOT NULL CHECK (entry_price > 0),
     stop_loss NUMERIC(12, 2) NOT NULL CHECK (stop_loss > 0),
     target_price NUMERIC(12, 2) NOT NULL CHECK (target_price > 0),
     risk_reward NUMERIC(6, 2) NOT NULL CHECK (risk_reward >= 0),
+    estimated_fees NUMERIC(8, 2) NOT NULL DEFAULT 13.20,
+    net_risk_reward NUMERIC(6, 2),
+    adr_points NUMERIC(10, 2),
     status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL'
         CHECK (status IN ('PENDING_APPROVAL', 'EXECUTING', 'APPROVED', 'REJECTED', 'EXPIRED', 'FAILED')),
     rejection_reason TEXT,
@@ -66,11 +77,18 @@ CREATE TABLE IF NOT EXISTS public.executed_trades (
     symbol TEXT NOT NULL,
     groww_symbol TEXT,
     side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    trade_type TEXT NOT NULL DEFAULT 'INTRADAY' CHECK (trade_type IN ('SWING', 'INTRADAY')),
+    product_type TEXT NOT NULL DEFAULT 'MIS' CHECK (product_type IN ('CNC', 'MIS')),
+    strategy_name TEXT,
     quantity INTEGER NOT NULL CHECK (quantity > 0),
     entry_price NUMERIC(12, 2) NOT NULL CHECK (entry_price > 0),
     exit_price NUMERIC(12, 2),
     stop_loss NUMERIC(12, 2) NOT NULL CHECK (stop_loss > 0),
+    initial_stop_loss NUMERIC(12, 2),
     target_price NUMERIC(12, 2) NOT NULL CHECK (target_price > 0),
+    estimated_fees NUMERIC(8, 2) NOT NULL DEFAULT 13.20,
+    breakeven_locked BOOLEAN NOT NULL DEFAULT FALSE,
+    exit_reason TEXT,
     is_paper_trade BOOLEAN NOT NULL DEFAULT TRUE,
     groww_order_id TEXT,
     gtt_order_id TEXT,
@@ -92,7 +110,30 @@ CREATE INDEX IF NOT EXISTS idx_executed_trades_proposal_id
     ON public.executed_trades (proposal_id);
 
 -- ============================================================================
--- 4. Automatic updated_at trigger for watchlist
+-- 4. System State: Persistent Circuit Breakers & Equity Tracking (Singleton)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.system_state (
+    id TEXT PRIMARY KEY DEFAULT 'default',
+    trading_mode TEXT NOT NULL DEFAULT 'ACTIVE'
+        CHECK (trading_mode IN ('ACTIVE', 'PAUSED', 'LOCKED_DAILY')),
+    paused_reason TEXT,
+    account_equity NUMERIC(12, 2) NOT NULL DEFAULT 2000.00,
+    peak_equity NUMERIC(12, 2) NOT NULL DEFAULT 2000.00,
+    last_close_equity NUMERIC(12, 2) NOT NULL DEFAULT 2000.00,
+    daily_realized_pnl NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+    daily_swing_entries INTEGER NOT NULL DEFAULT 0,
+    daily_intraday_entries INTEGER NOT NULL DEFAULT 0,
+    last_trading_date DATE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO public.system_state (id)
+VALUES ('default')
+ON CONFLICT (id) DO NOTHING;
+
+-- ============================================================================
+-- 5. Automatic updated_at trigger for watchlist & system_state
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS TRIGGER
@@ -111,15 +152,22 @@ CREATE TRIGGER trg_watchlist_updated_at
     FOR EACH ROW
     EXECUTE FUNCTION public.set_updated_at();
 
+DROP TRIGGER IF EXISTS trg_system_state_updated_at ON public.system_state;
+CREATE TRIGGER trg_system_state_updated_at
+    BEFORE UPDATE ON public.system_state
+    FOR EACH ROW
+    EXECUTE FUNCTION public.set_updated_at();
+
 -- ============================================================================
--- 5. Row Level Security (RLS)
+-- 6. Row Level Security (RLS)
 --    - Backend uses SUPABASE_SERVICE_KEY (bypasses RLS).
---    - Dashboard uses SUPABASE_ANON_KEY: read-only on proposals/trades,
+--    - Dashboard uses SUPABASE_ANON_KEY: read-only on proposals/trades/system_state,
 --      and scoped CRUD on watchlist (tighten to authenticated users if adding Auth).
 -- ============================================================================
 ALTER TABLE public.watchlist ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.trade_proposals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.executed_trades ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.system_state ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "watchlist_anon_all" ON public.watchlist;
 CREATE POLICY "watchlist_anon_all"
@@ -143,15 +191,24 @@ CREATE POLICY "executed_trades_anon_read"
     TO anon, authenticated
     USING (true);
 
+DROP POLICY IF EXISTS "system_state_anon_read" ON public.system_state;
+CREATE POLICY "system_state_anon_read"
+    ON public.system_state
+    FOR SELECT
+    TO anon, authenticated
+    USING (true);
+
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.watchlist TO anon, authenticated, service_role;
 GRANT SELECT ON public.trade_proposals TO anon, authenticated;
 GRANT ALL ON public.trade_proposals TO service_role;
 GRANT SELECT ON public.executed_trades TO anon, authenticated;
 GRANT ALL ON public.executed_trades TO service_role;
+GRANT SELECT ON public.system_state TO anon, authenticated;
+GRANT ALL ON public.system_state TO service_role;
 
 -- ============================================================================
--- 6. Supabase Realtime Publication
+-- 7. Supabase Realtime Publication
 -- ============================================================================
 DO $$
 BEGIN
@@ -171,5 +228,14 @@ BEGIN
           AND tablename = 'executed_trades'
     ) THEN
         ALTER PUBLICATION supabase_realtime ADD TABLE public.executed_trades;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_publication_tables
+        WHERE pubname = 'supabase_realtime'
+          AND schemaname = 'public'
+          AND tablename = 'system_state'
+    ) THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE public.system_state;
     END IF;
 END $$;

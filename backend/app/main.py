@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import inspect
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -12,6 +14,7 @@ from typing import Any, Literal
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
 from supabase import Client
 
 from app.broker import GrowwExecutor, UpstoxFeedManager
@@ -23,7 +26,9 @@ from app.models import (
     HealthResponse,
     ProposalActionRequest,
     ProposalActionResponse,
+    SystemStateRecord,
     TradeProposalRecord,
+    TradingModeStr,
 )
 from app.notify import TelegramNotifier
 from app.scheduler import MarketScheduler
@@ -31,6 +36,85 @@ from app.scheduler import MarketScheduler
 logger = logging.getLogger(__name__)
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+
+class SystemPauseRequest(BaseModel):
+    """Optional metadata payload for POST /api/system/pause."""
+
+    reason: str | None = None
+
+
+def _format_system_status_text(settings: Settings, state: SystemStateRecord) -> str:
+    """Format trading mode, system state, PnL, and IST time for Telegram replies."""
+    mode = "PAPER" if settings.paper_trading else "LIVE"
+    lines = [
+        "<b>Trading Agent Status</b>",
+        f"<b>Mode:</b> <code>{mode}</code>",
+        f"<b>Trading State:</b> <code>{html.escape(state.trading_mode)}</code>",
+    ]
+    if state.paused_reason:
+        lines.append(f"<b>Reason:</b> {html.escape(state.paused_reason)}")
+    lines.extend(
+        [
+            f"<b>Daily PnL:</b> <code>₹{state.daily_realized_pnl:,.2f}</code>",
+            f"<b>Consecutive Losses:</b> <code>{state.consecutive_losses}</code>",
+            f"<b>Time:</b> <code>{now_ist().strftime('%H:%M:%S IST (%d %b %Y)')}</code>",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _read_system_state(groww_exec: Any, sb: Any) -> SystemStateRecord | None:
+    """Fetch SystemStateRecord from GrowwExecutor or Supabase, returning None if unavailable."""
+    if groww_exec is not None and hasattr(groww_exec, "get_system_state"):
+        try:
+            maybe_state = groww_exec.get_system_state()
+            state = (
+                await maybe_state
+                if inspect.isawaitable(maybe_state)
+                else maybe_state
+            )
+            if isinstance(state, SystemStateRecord):
+                return state
+            if isinstance(state, dict) and isinstance(state.get("trading_mode"), str):
+                return SystemStateRecord(**state)
+            mode = getattr(state, "trading_mode", None)
+            if isinstance(mode, str):
+                raw_pnl = getattr(state, "daily_realized_pnl", 0.0)
+                raw_losses = getattr(state, "consecutive_losses", 0)
+                raw_peak = getattr(state, "peak_equity", 2000.0)
+                raw_reason = getattr(state, "paused_reason", None)
+                return SystemStateRecord(
+                    trading_mode=mode,  # type: ignore[arg-type]
+                    paused_reason=raw_reason if isinstance(raw_reason, str) else None,
+                    daily_realized_pnl=float(raw_pnl)
+                    if isinstance(raw_pnl, (int, float))
+                    else 0.0,
+                    consecutive_losses=int(raw_losses)
+                    if isinstance(raw_losses, int)
+                    else 0,
+                    peak_equity=float(raw_peak)
+                    if isinstance(raw_peak, (int, float))
+                    else 2000.0,
+                )
+        except Exception as exc:
+            logger.debug("Could not read system_state from groww_exec: %s", exc)
+
+    if sb is not None:
+        try:
+            res = await asyncio.to_thread(
+                lambda: sb.table("system_state")
+                .select("*")
+                .eq("id", "default")
+                .execute()
+            )
+            rows = res.data if isinstance(res.data, list) else []
+            if rows and isinstance(rows[0], dict):
+                return SystemStateRecord(**rows[0])
+        except Exception as exc:
+            logger.debug("Could not read system_state from supabase: %s", exc)
+
+    return None
 
 
 async def _fetch_proposal_row(sb: Client, proposal_id: str) -> dict[str, Any] | None:
@@ -174,6 +258,26 @@ async def process_proposal_decision(
             detail=f"Proposal {proposal_id} expired at {expires_at.isoformat()}",
         )
 
+    # 2b. System trading_mode check & Rulebook Section 2.4 no-duplicate open position guard
+    system_state = await _read_system_state(groww_exec, sb)
+    if system_state is not None and system_state.trading_mode != "ACTIVE":
+        err_msg = f"Trading mode is {system_state.trading_mode}; cannot execute order"
+        await _mark_proposal_failed(sb, proposal_id, err_msg, decided_via)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err_msg)
+
+    open_res = await asyncio.to_thread(
+        lambda: sb.table("executed_trades")
+        .select("id")
+        .eq("symbol", proposal.symbol)
+        .eq("status", "OPEN")
+        .execute()
+    )
+    open_rows = open_res.data if isinstance(open_res.data, list) else []
+    if open_rows:
+        err_msg = f"Duplicate open position already exists for {proposal.symbol}"
+        await _mark_proposal_failed(sb, proposal_id, err_msg, decided_via)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err_msg)
+
     # 3. Live slippage guard
     if not proposal.upstox_key:
         err_msg = "Proposal missing upstox_key for live LTP check"
@@ -311,8 +415,32 @@ def create_app(
                 decided_via=decided_via,
             )
 
+        async def _telegram_system_control_handler(
+            command: Literal["pause", "resume", "status"],
+        ) -> str:
+            if command == "pause":
+                sys_state = await groww_exec.update_system_state(
+                    {
+                        "trading_mode": "PAUSED",
+                        "paused_reason": "Manual Telegram /pause",
+                    }
+                )
+            elif command == "resume":
+                sys_state = await groww_exec.update_system_state(
+                    {
+                        "trading_mode": "ACTIVE",
+                        "paused_reason": None,
+                    }
+                )
+            else:
+                sys_state = await groww_exec.get_system_state()
+            return _format_system_status_text(resolved_settings, sys_state)
+
         upstox_feed.register_candle_callback(_on_candle_closed)
-        await notifier.start(_telegram_approval_handler)
+        await notifier.start(
+            _telegram_approval_handler,
+            system_control_handler=_telegram_system_control_handler,
+        )
         await scheduler.start()
 
         try:
@@ -356,15 +484,77 @@ def create_app(
             else 0
         )
 
+        trading_mode: TradingModeStr = "ACTIVE"
+        daily_realized_pnl = 0.0
+        consecutive_losses = 0
+        peak_equity = float(cfg.total_capital)
+
+        sys_state = await _read_system_state(groww_exec, getattr(state, "supabase", None))
+        if sys_state is not None:
+            trading_mode = sys_state.trading_mode
+            daily_realized_pnl = float(sys_state.daily_realized_pnl)
+            consecutive_losses = int(sys_state.consecutive_losses)
+            peak_equity = float(sys_state.peak_equity)
+
         return HealthResponse(
             status="ok" if scheduler_running else "degraded",
             paper_trading=cfg.paper_trading,
+            trading_mode=trading_mode,
             market_session_active=market_active,
             websocket_connected=ws_connected,
             scheduler_running=scheduler_running,
             groww_authenticated=groww_auth,
             active_watchlist_count=watchlist_count,
+            daily_realized_pnl=daily_realized_pnl,
+            consecutive_losses=consecutive_losses,
+            peak_equity=peak_equity,
             timestamp_ist=now_ist().isoformat(),
+        )
+
+    @fastapi_app.post(
+        "/api/system/pause",
+        response_model=SystemStateRecord,
+        dependencies=[Depends(verify_bearer_token)],
+    )
+    async def pause_system(
+        request: Request,
+        payload: SystemPauseRequest | None = Body(default=None),
+    ) -> SystemStateRecord:
+        groww_exec: GrowwExecutor | None = getattr(request.app.state, "groww_exec", None)
+        if groww_exec is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GrowwExecutor not initialized",
+            )
+        paused_reason = (
+            payload.reason
+            if payload is not None and payload.reason
+            else "Manual API pause"
+        )
+        return await groww_exec.update_system_state(
+            {
+                "trading_mode": "PAUSED",
+                "paused_reason": paused_reason,
+            }
+        )
+
+    @fastapi_app.post(
+        "/api/system/resume",
+        response_model=SystemStateRecord,
+        dependencies=[Depends(verify_bearer_token)],
+    )
+    async def resume_system(request: Request) -> SystemStateRecord:
+        groww_exec: GrowwExecutor | None = getattr(request.app.state, "groww_exec", None)
+        if groww_exec is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GrowwExecutor not initialized",
+            )
+        return await groww_exec.update_system_state(
+            {
+                "trading_mode": "ACTIVE",
+                "paused_reason": None,
+            }
         )
 
     @fastapi_app.post(

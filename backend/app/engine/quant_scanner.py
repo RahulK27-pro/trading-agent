@@ -1,10 +1,11 @@
-"""Deterministic intraday quant scanner with cooldown and indicator confirmation."""
+"""Deterministic Gate 1 + Gate 2 quant scanner with cooldown and strategy setup filters."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import pandas as pd
@@ -20,11 +21,33 @@ except ImportError:  # pragma: no cover - optional fallback
 
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager
 from app.db import IST, get_supabase
-from app.models import Candle, ScannerTrigger, TradeSide, WatchlistItem
+from app.engine.classifier import (
+    MarketSnapshot,
+    RiskConfig,
+    TradeClassifier,
+    TradeType,
+)
+from app.models import (
+    Candle,
+    DailyStockStats,
+    ScannerTrigger,
+    TradeSide,
+    WatchlistItem,
+)
 
 logger = logging.getLogger(__name__)
 
 MIN_BARS_REQUIRED = 21
+
+
+@dataclass(frozen=True)
+class _SetupMatch:
+    """Matched Gate 2 strategy setup with directional bias and audit reasons."""
+
+    side_bias: TradeSide
+    strategy_name: str
+    reasons: list[str]
+    is_episodic_pivot: bool = False
 
 
 def _to_ist(dt: datetime) -> datetime:
@@ -89,8 +112,316 @@ def _compute_session_vwap(df: pd.DataFrame, session_date: date) -> float:
     return float((typical_price * session_df["volume"]).sum() / total_volume)
 
 
+def _compute_days_to_earnings(
+    next_earnings_date: date | None, current_date: date
+) -> int | None:
+    """Return non-negative calendar days until next earnings, or None if unknown/past."""
+    if next_earnings_date is None:
+        return None
+    delta = (next_earnings_date - current_date).days
+    return delta if delta >= 0 else None
+
+
+def _match_swing_setup(
+    *,
+    daily_stats: DailyStockStats,
+    close_price: float,
+    open_price: float,
+    low_price: float,
+    latest_volume: int,
+    volume_ma_20: float,
+    volume_ratio: float,
+    vwap: float,
+    ema_9: float,
+    ema_21: float,
+    gap_pct: float,
+    rvol: float,
+    orh: float | None,
+    prior_5_bar_high: float,
+) -> _SetupMatch | None:
+    """Evaluate Gate 2 CNC Swing strategy setups."""
+    breaking_higher = (
+        orh is not None and close_price > orh
+    ) or close_price > prior_5_bar_high
+
+    # 1. Episodic Pivot (EP)
+    if (
+        gap_pct >= 5.0
+        and rvol >= 2.0
+        and close_price > open_price
+        and close_price > vwap
+        and breaking_higher
+    ):
+        return _SetupMatch(
+            side_bias="BUY",
+            strategy_name="Episodic Pivot",
+            is_episodic_pivot=True,
+            reasons=[
+                f"Episodic Pivot gap +{gap_pct:.2f}% with RVOL {rvol:.2f}x",
+                f"Bullish close above VWAP ({close_price:.2f} > {vwap:.2f})",
+                (
+                    f"Breakout above ORH ({orh:.2f})"
+                    if orh is not None and close_price > orh
+                    else f"Breakout above prior 5-bar high ({prior_5_bar_high:.2f})"
+                ),
+            ],
+        )
+
+    # 2. Minervini SEPA Pullback
+    trend_template = (
+        daily_stats.sma_50 > daily_stats.sma_150 > daily_stats.sma_200 > 0
+        and close_price > daily_stats.sma_50
+        and daily_stats.high_52w > 0
+        and close_price >= 0.75 * daily_stats.high_52w
+    )
+    near_ema_20 = daily_stats.ema_20 > 0 and (
+        abs(close_price - daily_stats.ema_20) / daily_stats.ema_20 <= 0.03
+        or (
+            low_price <= daily_stats.ema_20 * 1.015
+            and close_price >= daily_stats.ema_20 * 0.98
+        )
+    )
+    if (
+        trend_template
+        and near_ema_20
+        and close_price > open_price
+        and latest_volume >= 1.5 * volume_ma_20
+    ):
+        return _SetupMatch(
+            side_bias="BUY",
+            strategy_name="Minervini SEPA Pullback",
+            reasons=[
+                "SEPA Stage-2 alignment (Close > 50 > 150 > 200 SMA, within 25% of 52W high)",
+                f"Pullback bounce near 20 EMA ({daily_stats.ema_20:.2f})",
+                f"Green reversal candle on {volume_ratio:.2f}x volume",
+            ],
+        )
+
+    # 3. Connors Mean-Reversion (RSI-2)
+    above_200 = (
+        close_price > daily_stats.sma_200
+        if daily_stats.sma_200 > 0
+        else bool(daily_stats.above_200_dma)
+    )
+    if above_200 and daily_stats.rsi_2 < 10.0 and close_price > open_price:
+        return _SetupMatch(
+            side_bias="BUY",
+            strategy_name="Connors RSI-2",
+            reasons=[
+                "Stock above 200 DMA",
+                f"Connors RSI(2)={daily_stats.rsi_2:.2f} < 10 oversold pullback",
+                f"Green 1m reversal close ({close_price:.2f} > {open_price:.2f})",
+            ],
+        )
+
+    # 4. Qullamaggie Momentum Breakout
+    if (
+        ema_9 > ema_21
+        and close_price > vwap
+        and close_price > open_price
+        and latest_volume >= 1.5 * volume_ma_20
+        and breaking_higher
+    ):
+        return _SetupMatch(
+            side_bias="BUY",
+            strategy_name="Qullamaggie Momentum Breakout",
+            reasons=[
+                f"EMA9 > EMA21 bullish alignment ({ema_9:.2f} > {ema_21:.2f})",
+                f"Close above VWAP ({close_price:.2f} > {vwap:.2f})",
+                f"Volume surge {volume_ratio:.2f}x 20-bar MA",
+                (
+                    f"Breakout above ORH ({orh:.2f})"
+                    if orh is not None and close_price > orh
+                    else f"Breakout above prior 5-bar high ({prior_5_bar_high:.2f})"
+                ),
+            ],
+        )
+
+    return None
+
+
+def _match_intraday_setup(
+    *,
+    now_t: time,
+    candles: list[Candle],
+    session_date: date,
+    close_price: float,
+    open_price: float,
+    high_price: float,
+    low_price: float,
+    latest_volume: int,
+    prior_volume: int,
+    volume_ma_20: float,
+    volume_ratio: float,
+    vwap: float,
+    ema_9: float,
+    ema_21: float,
+    rsi_14: float,
+    gap_pct: float,
+    orh: float | None,
+    orl: float | None,
+) -> _SetupMatch | None:
+    """Evaluate Gate 2 MIS Intraday setups within strict RULEBOOK time windows."""
+    # 1. Gap-and-Go [09:25 - 10:15]
+    if time(9, 25) <= now_t <= time(10, 15) and 2.0 <= abs(gap_pct) <= 5.0:
+        session_prior = [
+            c for c in candles[:-1] if _to_ist(c.timestamp).date() == session_date
+        ]
+        ref_bars = session_prior if session_prior else candles[-6:-1]
+        recent_high = max(float(bar.high) for bar in ref_bars)
+        recent_low = min(float(bar.low) for bar in ref_bars)
+
+        if (
+            gap_pct >= 2.0
+            and close_price > vwap
+            and close_price > open_price
+            and close_price > recent_high
+        ):
+            return _SetupMatch(
+                side_bias="BUY",
+                strategy_name="Gap-and-Go",
+                reasons=[
+                    f"Gap-and-Go +{gap_pct:.2f}% holding above VWAP ({vwap:.2f})",
+                    f"Breaking intraday high ({recent_high:.2f})",
+                    f"Volume ratio {volume_ratio:.2f}x",
+                ],
+            )
+        if (
+            gap_pct <= -2.0
+            and close_price < vwap
+            and close_price < open_price
+            and close_price < recent_low
+        ):
+            return _SetupMatch(
+                side_bias="SELL",
+                strategy_name="Gap-and-Go",
+                reasons=[
+                    f"Gap-and-Go {gap_pct:.2f}% holding below VWAP ({vwap:.2f})",
+                    f"Breaking intraday low ({recent_low:.2f})",
+                    f"Volume ratio {volume_ratio:.2f}x",
+                ],
+            )
+
+    # 09:25 - 09:30 is exclusively reserved for qualifying Gap-and-Go setups.
+    if time(9, 25) <= now_t < time(9, 30):
+        return None
+
+    # 2. Opening Range Breakout (ORB) [09:30 - 10:30]
+    if (
+        time(9, 30) <= now_t <= time(10, 30)
+        and orh is not None
+        and orl is not None
+        and latest_volume >= 1.5 * volume_ma_20
+    ):
+        if close_price > orh and close_price > vwap and close_price > open_price:
+            return _SetupMatch(
+                side_bias="BUY",
+                strategy_name="ORB",
+                reasons=[
+                    f"ORB upside breakout ({close_price:.2f} > ORH {orh:.2f})",
+                    f"Aligned above VWAP ({vwap:.2f})",
+                    f"Volume surge {volume_ratio:.2f}x 20-bar MA",
+                ],
+            )
+        if close_price < orl and close_price < vwap and close_price < open_price:
+            return _SetupMatch(
+                side_bias="SELL",
+                strategy_name="ORB",
+                reasons=[
+                    f"ORB downside breakdown ({close_price:.2f} < ORL {orl:.2f})",
+                    f"Aligned below VWAP ({vwap:.2f})",
+                    f"Volume surge {volume_ratio:.2f}x 20-bar MA",
+                ],
+            )
+
+    # 3. Institutional VWAP Pullback [10:30 - 12:00 or 14:00 - 14:30]
+    in_vwap_window = (time(10, 30) <= now_t <= time(12, 0)) or (
+        time(14, 0) <= now_t <= time(14, 30)
+    )
+    if in_vwap_window:
+        recent_window = candles[-5:]
+        if (
+            ema_9 > ema_21
+            and close_price > vwap
+            and close_price > open_price
+            and any(float(bar.low) <= vwap * 1.003 for bar in recent_window)
+        ):
+            return _SetupMatch(
+                side_bias="BUY",
+                strategy_name="Institutional VWAP Pullback",
+                reasons=[
+                    f"Uptrend EMA9 > EMA21 ({ema_9:.2f} > {ema_21:.2f})",
+                    f"Clean bullish rejection off VWAP ({vwap:.2f})",
+                    f"Volume ratio {volume_ratio:.2f}x",
+                ],
+            )
+        if (
+            ema_9 < ema_21
+            and close_price < vwap
+            and close_price < open_price
+            and any(float(bar.high) >= vwap * 0.997 for bar in recent_window)
+        ):
+            return _SetupMatch(
+                side_bias="SELL",
+                strategy_name="Institutional VWAP Pullback",
+                reasons=[
+                    f"Downtrend EMA9 < EMA21 ({ema_9:.2f} < {ema_21:.2f})",
+                    f"Clean bearish rejection off VWAP ({vwap:.2f})",
+                    f"Volume ratio {volume_ratio:.2f}x",
+                ],
+            )
+
+    # 4. Exhaustion Reversal to VWAP [10:30 - 14:00]
+    #    - Snapback distance must be >= 1.2% (bans < 1% scalps).
+    #    - Never short a rising parabolic breakout: SELL requires red close + upper rejection wick + declining volume.
+    if (
+        time(10, 30) <= now_t <= time(14, 0)
+        and vwap > 0
+        and abs(close_price - vwap) / vwap >= 0.012
+        and latest_volume < prior_volume
+    ):
+        bar_range = high_price - low_price
+        if bar_range > 0:
+            upper_wick = high_price - max(open_price, close_price)
+            lower_wick = min(open_price, close_price) - low_price
+            vwap_dist_pct = abs(close_price - vwap) / vwap * 100.0
+
+            if (
+                close_price > vwap
+                and rsi_14 > 80.0
+                and close_price < open_price
+                and upper_wick >= 0.35 * bar_range
+            ):
+                return _SetupMatch(
+                    side_bias="SELL",
+                    strategy_name="Exhaustion Reversal to VWAP",
+                    reasons=[
+                        f"Extended +{vwap_dist_pct:.2f}% above VWAP ({vwap:.2f})",
+                        f"Overbought RSI(14)={rsi_14:.1f} > 80 with upper rejection wick",
+                        f"Declining volume ({latest_volume} < {prior_volume}) and red reversal close",
+                    ],
+                )
+            if (
+                close_price < vwap
+                and rsi_14 < 20.0
+                and close_price > open_price
+                and lower_wick >= 0.35 * bar_range
+            ):
+                return _SetupMatch(
+                    side_bias="BUY",
+                    strategy_name="Exhaustion Reversal to VWAP",
+                    reasons=[
+                        f"Extended -{vwap_dist_pct:.2f}% below VWAP ({vwap:.2f})",
+                        f"Oversold RSI(14)={rsi_14:.1f} < 20 with bullish lower rejection wick",
+                        f"Declining volume ({latest_volume} < {prior_volume}) and green reversal close",
+                    ],
+                )
+
+    return None
+
+
 class QuantScanner:
-    """Evaluates closed 1-minute candles for high-momentum breakout setups."""
+    """Evaluates closed 1-minute candles through Gate 1 Classifier and Gate 2 Setups."""
 
     def __init__(
         self,
@@ -160,7 +491,11 @@ class QuantScanner:
 
     async def _resolve_watchlist_item(self, upstox_key: str) -> WatchlistItem | None:
         """Resolve an active watchlist item or controlled NSE_EQ fallback if unseeded."""
-        if not upstox_key or upstox_key == NIFTY_50_KEY or upstox_key.startswith("NSE_INDEX|"):
+        if (
+            not upstox_key
+            or upstox_key == NIFTY_50_KEY
+            or upstox_key.startswith("NSE_INDEX|")
+        ):
             return None
 
         cache_stale = (
@@ -200,8 +535,12 @@ class QuantScanner:
         elapsed = candle_ts - _to_ist(last_ts)
         return elapsed < timedelta(minutes=cooldown_minutes)
 
-    def _collect_candles(self, upstox_key: str, candle: Candle, candle_ts: datetime) -> list[Candle]:
-        candles = list(self.upstox_feed.get_candles(upstox_key, interval="1m", limit=120))
+    def _collect_candles(
+        self, upstox_key: str, candle: Candle, candle_ts: datetime
+    ) -> list[Candle]:
+        candles = list(
+            self.upstox_feed.get_candles(upstox_key, interval="1m", limit=120)
+        )
         normalized_tail = candle.model_copy(update={"timestamp": candle_ts})
 
         if not candles:
@@ -217,17 +556,84 @@ class QuantScanner:
     async def on_candle_closed(
         self, upstox_key: str, candle: Candle
     ) -> ScannerTrigger | None:
-        """Evaluate indicators on a newly closed 1-minute candle and emit a trigger."""
+        """Evaluate Gate 1 classifier and Gate 2 indicators on a closed 1m candle."""
         item = await self._resolve_watchlist_item(upstox_key)
         if item is None:
+            return None
+
+        if item.is_frozen or item.is_asm_gsm or not item.is_nifty_200:
+            logger.debug(
+                "Skipping banned/frozen stock %s (frozen=%s, asm_gsm=%s, nifty200=%s)",
+                item.symbol,
+                item.is_frozen,
+                item.is_asm_gsm,
+                item.is_nifty_200,
+            )
             return None
 
         candle_ts = _to_ist(candle.timestamp)
         if self._is_in_cooldown(upstox_key, candle_ts):
             return None
 
+        daily_stats = self.upstox_feed.get_daily_stats(upstox_key)
+        if daily_stats is None:
+            logger.debug("Missing daily stats for %s", upstox_key)
+            return None
+
         candles = self._collect_candles(upstox_key, candle, candle_ts)
         if len(candles) < MIN_BARS_REQUIRED:
+            return None
+
+        latest = candles[-1]
+        close_price = float(latest.close)
+        open_price = float(latest.open)
+        high_price = float(latest.high)
+        low_price = float(latest.low)
+        latest_volume = max(0, int(latest.volume))
+        prior_volume = max(0, int(candles[-2].volume))
+
+        gap_pct = float(self.upstox_feed.get_gap_pct(upstox_key))
+        rvol = float(self.upstox_feed.get_intraday_rvol(upstox_key, candle_ts))
+        nifty_20, nifty_50 = self.upstox_feed.get_nifty_regime()
+        days_to_earnings = _compute_days_to_earnings(
+            item.next_earnings_date, candle_ts.date()
+        )
+        is_gap_and_go_candidate = (
+            2.0 <= abs(gap_pct) <= 5.0
+            and time(9, 25) <= candle_ts.time() <= time(10, 15)
+        )
+
+        above_50_dma = (
+            close_price > daily_stats.sma_50
+            if daily_stats.sma_50 > 0
+            else bool(daily_stats.above_50_dma)
+        )
+        above_200_dma = (
+            close_price > daily_stats.sma_200
+            if daily_stats.sma_200 > 0
+            else bool(daily_stats.above_200_dma)
+        )
+
+        snap = MarketSnapshot(
+            symbol=item.symbol,
+            ltp=close_price,
+            adr_pct=float(daily_stats.adr_pct),
+            avg_daily_volume=int(daily_stats.avg_daily_volume_20),
+            rvol=rvol,
+            above_50_dma=above_50_dma,
+            above_200_dma=above_200_dma,
+            nifty_above_20_ema=bool(nifty_20),
+            nifty_above_50_ema=bool(nifty_50),
+            days_to_earnings=days_to_earnings,
+            is_gap_and_go_candidate=is_gap_and_go_candidate,
+            gap_pct=gap_pct,
+        )
+
+        # Gate 1: Swing vs Intraday vs Ignore Classifier
+        classification = TradeClassifier(
+            RiskConfig.from_settings(self.settings)
+        ).classify(snap, current_time=candle_ts.time())
+        if classification.trade_type == TradeType.IGNORE:
             return None
 
         frame = pd.DataFrame(
@@ -250,74 +656,68 @@ class QuantScanner:
         ema_21 = _compute_ema(frame["close"], length=21)
         rsi_14 = _compute_rsi(frame["close"], length=14)
         volume_ma_20 = _compute_volume_ma(frame["volume"], length=20)
-
         if volume_ma_20 <= 0.0:
             return None
 
-        latest = candles[-1]
-        close_price = float(latest.close)
-        open_price = float(latest.open)
-        latest_volume = max(0, int(latest.volume))
         volume_ratio = latest_volume / volume_ma_20
+        opening_range = self.upstox_feed.get_opening_range(upstox_key)
+        orh, orl = opening_range if opening_range is not None else (None, None)
+        prior_5_bar_high = max(float(bar.high) for bar in candles[-6:-1])
 
-        if latest_volume < 1.5 * volume_ma_20:
-            return None
-
-        prior_5_bars = candles[-6:-1]
-        prior_5_bar_high = max(float(bar.high) for bar in prior_5_bars)
-        prior_5_bar_low = min(float(bar.low) for bar in prior_5_bars)
-
-        side_bias: TradeSide | None = None
-        reasons: list[str] = []
-
-        is_buy = (
-            close_price > vwap
-            and ema_9 > ema_21
-            and 55.0 <= rsi_14 <= 78.0
-            and (close_price > open_price or close_price > prior_5_bar_high)
-        )
-        is_sell = (
-            close_price < vwap
-            and ema_9 < ema_21
-            and 22.0 <= rsi_14 <= 45.0
-            and (close_price < open_price or close_price < prior_5_bar_low)
-        )
-
-        if is_buy:
-            side_bias = "BUY"
-            reasons = [
-                f"Close above VWAP ({close_price:.2f} > {vwap:.2f})",
-                f"EMA9 > EMA21 bullish alignment ({ema_9:.2f} > {ema_21:.2f})",
-                f"Volume spike {volume_ratio:.2f}x 20-period MA",
-                f"RSI(14)={rsi_14:.1f} in bullish momentum zone",
-            ]
-            if close_price > prior_5_bar_high:
-                reasons.append(f"Breakout above prior 5-bar high ({prior_5_bar_high:.2f})")
-            else:
-                reasons.append("Bullish candle close above open")
-        elif is_sell:
-            side_bias = "SELL"
-            reasons = [
-                f"Close below VWAP ({close_price:.2f} < {vwap:.2f})",
-                f"EMA9 < EMA21 bearish alignment ({ema_9:.2f} < {ema_21:.2f})",
-                f"Volume spike {volume_ratio:.2f}x 20-period MA",
-                f"RSI(14)={rsi_14:.1f} in bearish momentum zone",
-            ]
-            if close_price < prior_5_bar_low:
-                reasons.append(f"Breakdown below prior 5-bar low ({prior_5_bar_low:.2f})")
-            else:
-                reasons.append("Bearish candle close below open")
+        # Gate 2: Strategy Setup Filter
+        if classification.trade_type == TradeType.SWING:
+            match = _match_swing_setup(
+                daily_stats=daily_stats,
+                close_price=close_price,
+                open_price=open_price,
+                low_price=low_price,
+                latest_volume=latest_volume,
+                volume_ma_20=volume_ma_20,
+                volume_ratio=volume_ratio,
+                vwap=vwap,
+                ema_9=ema_9,
+                ema_21=ema_21,
+                gap_pct=gap_pct,
+                rvol=rvol,
+                orh=orh,
+                prior_5_bar_high=prior_5_bar_high,
+            )
         else:
+            match = _match_intraday_setup(
+                now_t=candle_ts.time(),
+                candles=candles,
+                session_date=candle_ts.date(),
+                close_price=close_price,
+                open_price=open_price,
+                high_price=high_price,
+                low_price=low_price,
+                latest_volume=latest_volume,
+                prior_volume=prior_volume,
+                volume_ma_20=volume_ma_20,
+                volume_ratio=volume_ratio,
+                vwap=vwap,
+                ema_9=ema_9,
+                ema_21=ema_21,
+                rsi_14=rsi_14,
+                gap_pct=gap_pct,
+                orh=orh,
+                orl=orl,
+            )
+
+        if match is None:
             return None
 
         self._last_triggered_at[upstox_key] = candle_ts
+        reasons = [classification.reason, *match.reasons]
 
         return ScannerTrigger(
             symbol=item.symbol,
             isin=item.isin,
             upstox_key=upstox_key,
             groww_symbol=item.groww_symbol,
-            side_bias=side_bias,
+            side_bias=match.side_bias,
+            trade_type=classification.trade_type.value,  # type: ignore[arg-type]
+            strategy_name=match.strategy_name,
             trigger_price=round(close_price, 2),
             vwap=round(vwap, 2),
             ema_9=round(ema_9, 2),
@@ -326,6 +726,14 @@ class QuantScanner:
             volume=latest_volume,
             volume_ma_20=round(volume_ma_20, 2),
             volume_ratio=round(volume_ratio, 2),
+            rvol=round(rvol, 2),
+            gap_pct=round(gap_pct, 2),
+            adr_pct=round(float(daily_stats.adr_pct), 2),
+            adr_points=round(float(daily_stats.adr_points), 2),
+            atr_14=round(float(daily_stats.atr_14), 2),
+            orh=round(orh, 2) if orh is not None else None,
+            orl=round(orl, 2) if orl is not None else None,
+            is_episodic_pivot=match.is_episodic_pivot,
             triggered_at=candle_ts,
             reasons=reasons,
         )

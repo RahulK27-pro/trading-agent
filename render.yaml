@@ -13,17 +13,25 @@ services:
       - key: PAPER_TRADING
         value: "True"
       - key: GEMINI_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.5-flash
+      - key: TOTAL_CAPITAL
+        value: "2000"
+      - key: MAX_CNC_CAPITAL
+        value: "1900"
+      - key: MAX_MIS_CAPITAL
+        value: "3800"
       - key: MAX_CAPITAL_PER_TRADE
-        value: "10000"
+        value: "3800"
+      - key: MAX_RISK_PER_TRADE
+        value: "60"
       - key: MAX_DAILY_LOSS
-        value: "1500"
+        value: "100"
       - key: MAX_OPEN_POSITIONS
-        value: "3"
+        value: "1"
       - key: MAX_SLIPPAGE_PCT
         value: "0.3"
       - key: RISK_PER_TRADE_PCT
-        value: "1.0"
+        value: "3.0"
       - key: PROPOSAL_TTL_SECONDS
         value: "60"
       - key: COOLDOWN_MINUTES
@@ -35,7 +43,7 @@ services:
       - key: API_BEARER_TOKEN
         sync: false
       - key: CORS_ORIGINS
-        value: http://localhost:3000
+        value: http://localhost:3000,https://trading-agent-dashboard-tau.vercel.app
       - key: UPSTOX_ANALYTICS_TOKEN
         sync: false
       - key: GEMINI_API_KEY

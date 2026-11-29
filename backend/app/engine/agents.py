@@ -1,4 +1,4 @@
-"""Multi-agent AI evaluation pipeline (Gemini 2.5 Technical + News + Python Risk Manager)."""
+"""Multi-agent AI evaluation pipeline (Technical + News + Deterministic Gate 3 AntiLossGuard)."""
 
 from __future__ import annotations
 
@@ -23,13 +23,16 @@ except ImportError:  # pragma: no cover - optional in environments without SDK
 
 from app.broker.groww_exec import GrowwExecutor
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager
-from app.db import get_supabase, now_ist, now_utc
+from app.db import get_supabase, now_utc
+from app.engine.classifier import AntiLossGuard, RiskConfig, TradeType
 from app.models import (
     AgentReasoning,
     Candle,
     NewsSentimentResult,
+    ProductTypeStr,
     RiskAssessment,
     ScannerTrigger,
+    SystemStateRecord,
     TechnicalPrediction,
     TradeProposalRecord,
 )
@@ -41,7 +44,7 @@ _ModelT = TypeVar("_ModelT", bound=BaseModel)
 GOOGLE_NEWS_RSS_URL = (
     "https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
 )
-MIN_RISK_REWARD = 2.0
+MIN_TARGET_DISTANCE_PCT = 0.01  # Bans < 1% scalps per RULEBOOK.md
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -72,7 +75,9 @@ def _parse_structured_response(response: Any, schema_cls: type[_ModelT]) -> _Mod
     if isinstance(text, str) and text.strip():
         return schema_cls.model_validate_json(_strip_json_fences(text))
 
-    raise ValueError(f"Unable to parse structured {schema_cls.__name__} from Gemini response.")
+    raise ValueError(
+        f"Unable to parse structured {schema_cls.__name__} from Gemini response."
+    )
 
 
 def _format_candles_compact(candles: list[Candle], max_rows: int = 20) -> str:
@@ -89,7 +94,7 @@ def _format_candles_compact(candles: list[Candle], max_rows: int = 20) -> str:
 
 
 class MultiAgentPipeline:
-    """Coordinates Technical AI, News AI, and deterministic Risk Manager checks."""
+    """Coordinates Technical AI, News AI, and deterministic Gate 3 AntiLossGuard checks."""
 
     def __init__(
         self,
@@ -200,6 +205,72 @@ class MultiAgentPipeline:
             )
             return []
 
+    async def _has_duplicate_active_order(self, symbol: str) -> bool:
+        """Check Supabase for any pending/executing proposal or open trade on ``symbol``."""
+        try:
+            sb = self._get_supabase()
+        except RuntimeError as exc:
+            logger.debug("Supabase unavailable for duplicate order check: %s", exc)
+            return False
+
+        try:
+            proposals_res = await asyncio.to_thread(
+                lambda: sb.table("trade_proposals")
+                .select("id, status")
+                .eq("symbol", symbol)
+                .execute()
+            )
+            for row in proposals_res.data or []:
+                if isinstance(row, dict) and row.get("status") in (
+                    "PENDING_APPROVAL",
+                    "EXECUTING",
+                ):
+                    return True
+
+            trades_res = await asyncio.to_thread(
+                lambda: sb.table("executed_trades")
+                .select("id, status")
+                .eq("symbol", symbol)
+                .eq("status", "OPEN")
+                .execute()
+            )
+            for row in trades_res.data or []:
+                if isinstance(row, dict) and row.get("status") == "OPEN":
+                    return True
+        except Exception as exc:
+            logger.warning(
+                "Duplicate order check failed for %s; failing closed: %s",
+                symbol,
+                exc,
+            )
+            return True
+
+        return False
+
+    async def _freeze_watchlist_stock(
+        self, trigger: ScannerTrigger, reason: str
+    ) -> None:
+        """Freeze a watchlist stock in Supabase when a corporate action is detected."""
+        try:
+            sb = self._get_supabase()
+            await asyncio.to_thread(
+                lambda: sb.table("watchlist")
+                .update({"is_frozen": True, "freeze_reason": reason[:250]})
+                .eq("symbol", trigger.symbol)
+                .execute()
+            )
+            logger.warning(
+                "Frozen watchlist stock %s due to corporate action: %s",
+                trigger.symbol,
+                reason,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to freeze watchlist stock %s in Supabase: %s",
+                trigger.symbol,
+                exc,
+            )
+
     @staticmethod
     def _fallback_technical_prediction(
         trigger: ScannerTrigger, reason: str
@@ -215,6 +286,8 @@ class MultiAgentPipeline:
         return TechnicalPrediction(
             approved=False,
             side=trigger.side_bias,
+            strategy_name=trigger.strategy_name,
+            is_episodic_pivot=trigger.is_episodic_pivot,
             confidence=0.0,
             entry_price=round(entry, 2),
             stop_loss=sl,
@@ -227,7 +300,7 @@ class MultiAgentPipeline:
     async def _run_technical_agent(
         self, trigger: ScannerTrigger
     ) -> TechnicalPrediction:
-        """Analyze multi-timeframe price action and Nifty 50 context via Gemini."""
+        """Analyze multi-timeframe price action and RULEBOOK constraints via Gemini."""
         stock_5m, stock_15m, stock_day, nifty_5m, nifty_15m = await asyncio.gather(
             self._safe_fetch_historical(trigger.upstox_key, "5minute", 30),
             self._safe_fetch_historical(trigger.upstox_key, "15minute", 30),
@@ -246,17 +319,35 @@ class MultiAgentPipeline:
         if not nifty_5m:
             nifty_5m = self.upstox_feed.get_candles(NIFTY_50_KEY, "1m", 20)
 
+        is_swing = trigger.trade_type == "SWING"
+        target_expectation = (
+            "+8% to +15%+ (Min R:R 1:2.5 for CNC Swing)"
+            if is_swing
+            else "+1.5% to +2.5% (Min R:R 1:2.0 for MIS Intraday)"
+        )
+        max_stop_ref = (
+            f"<= 1.5 * ATR(14) ({1.5 * trigger.atr_14:.2f} pts)"
+            if trigger.is_episodic_pivot and trigger.atr_14 > 0
+            else f"<= 1.0 * ADR ({trigger.adr_points:.2f} pts)"
+        )
+
         prompt = (
-            "You are an institutional Indian NSE intraday technical analyst.\n"
-            "Evaluate this quant scanner trigger strictly for intraday MIS execution.\n"
-            "Approve ONLY if multi-timeframe structure, Nifty 50 alignment, and risk-reward (>= 2.0) are clean.\n"
-            "For BUY: stop_loss < entry_price < target_price. For SELL: target_price < entry_price < stop_loss.\n\n"
+            "You are an institutional Indian NSE quantitative technical analyst.\n"
+            f"Evaluate this {trigger.trade_type} trigger under strict RULEBOOK.md rules:\n"
+            f"- Strategy: {trigger.strategy_name} (is_episodic_pivot={trigger.is_episodic_pivot})\n"
+            f"- Target Expectation: {target_expectation}\n"
+            f"- Stop-Loss Cap: {max_stop_ref}. NEVER widen stops beyond this cap.\n"
+            "- BANNED: NEVER propose < 1% target scalps (abs(target - entry) / entry MUST be >= 0.01).\n"
+            "- BANNED: NEVER propose parabolic shorting (do not short rising breakout spikes).\n"
+            "- Geometry: For BUY, stop_loss < entry_price < target_price. For SELL, target_price < entry_price < stop_loss.\n\n"
             f"TRIGGER:\n"
-            f"- Symbol: {trigger.symbol} ({trigger.upstox_key})\n"
-            f"- Side Bias: {trigger.side_bias}\n"
-            f"- Trigger Price: {trigger.trigger_price:.2f}\n"
+            f"- Symbol: {trigger.symbol} ({trigger.upstox_key}) | Trade Type: {trigger.trade_type}\n"
+            f"- Side Bias: {trigger.side_bias} | Strategy: {trigger.strategy_name}\n"
+            f"- Trigger Price: {trigger.trigger_price:.2f} | Gap%: {trigger.gap_pct:.2f}%\n"
+            f"- ADR%: {trigger.adr_pct:.2f}% | ADR pts: {trigger.adr_points:.2f} | ATR(14): {trigger.atr_14:.2f}\n"
+            f"- ORH: {trigger.orh} | ORL: {trigger.orl}\n"
             f"- VWAP: {trigger.vwap:.2f} | EMA9: {trigger.ema_9:.2f} | EMA21: {trigger.ema_21:.2f}\n"
-            f"- RSI(14): {trigger.rsi_14:.2f} | Volume Ratio: {trigger.volume_ratio:.2f}x\n"
+            f"- RSI(14): {trigger.rsi_14:.2f} | Volume Ratio: {trigger.volume_ratio:.2f}x | RVOL: {trigger.rvol:.2f}x\n"
             f"- Reasons: {', '.join(trigger.reasons)}\n\n"
             f"STOCK 5m CANDLES (latest 30):\n{_format_candles_compact(stock_5m, 30)}\n\n"
             f"STOCK 15m CANDLES (latest 20):\n{_format_candles_compact(stock_15m, 20)}\n\n"
@@ -266,7 +357,7 @@ class MultiAgentPipeline:
         )
 
         try:
-            return await self._generate_structured(prompt, TechnicalPrediction)
+            tech = await self._generate_structured(prompt, TechnicalPrediction)
         except Exception as exc:
             logger.warning(
                 "Technical agent failed closed for %s: %s", trigger.symbol, exc
@@ -274,6 +365,27 @@ class MultiAgentPipeline:
             return self._fallback_technical_prediction(
                 trigger, f"Technical agent failed closed: {exc}"
             )
+
+        updates: dict[str, Any] = {}
+        if not tech.strategy_name:
+            updates["strategy_name"] = trigger.strategy_name
+        if trigger.is_episodic_pivot and not tech.is_episodic_pivot:
+            updates["is_episodic_pivot"] = True
+
+        target_dist_pct = (
+            abs(float(tech.target_price) - float(tech.entry_price))
+            / float(tech.entry_price)
+            if tech.entry_price > 0
+            else 0.0
+        )
+        if tech.approved and target_dist_pct < MIN_TARGET_DISTANCE_PCT:
+            updates["approved"] = False
+            updates["setup_quality"] = "WEAK"
+            updates["summary"] = (
+                f"{tech.summary} (Rejected: target distance {target_dist_pct * 100:.2f}% < 1.0% scalp banned)"
+            ).strip()
+
+        return tech.model_copy(update=updates) if updates else tech
 
     async def _fetch_stock_headlines(self, symbol: str) -> list[str]:
         """Fetch up to 8 recent Google News RSS headlines for the NSE symbol."""
@@ -302,7 +414,7 @@ class MultiAgentPipeline:
     async def _run_news_agent(
         self, trigger: ScannerTrigger
     ) -> NewsSentimentResult:
-        """Screen recent headlines for earnings, regulatory, or adverse event risks."""
+        """Screen headlines for earnings, corporate actions, regulatory, or adverse risks."""
         headlines = await self._fetch_stock_headlines(trigger.symbol)
         headlines_block = (
             "\n".join(f"- {h}" for h in headlines)
@@ -311,25 +423,18 @@ class MultiAgentPipeline:
         )
 
         prompt = (
-            "You are an Indian equity event-risk and news sentiment analyst.\n"
-            f"Evaluate headlines for {trigger.symbol} ({trigger.side_bias} intraday setup).\n"
-            "Flag risk_flag as EARNINGS_IMMINENT, ADVERSE_NEWS, or REGULATORY if any headline indicates "
-            "upcoming/just-released earnings, SEBI/regulatory action, fraud, downgrade, or major adverse shock.\n"
-            "Set approved=false whenever risk_flag != NONE or sentiment strongly contradicts the trade.\n\n"
+            "You are an Indian equity event-risk, corporate-action, and news sentiment analyst.\n"
+            f"Evaluate headlines for {trigger.symbol} ({trigger.side_bias} {trigger.trade_type} - {trigger.strategy_name}).\n"
+            "Extract:\n"
+            "1. days_to_earnings (integer days until upcoming quarterly results if mentioned, else null).\n"
+            "2. corporate_action_detected=true (and corporate_action_detail) if any split, bonus, merger, demerger, rights issue, or delisting is announced.\n"
+            "3. risk_flag as EARNINGS_IMMINENT, ADVERSE_NEWS, or REGULATORY if headlines show imminent earnings, SEBI/regulatory action, fraud, downgrade, or adverse shock.\n"
+            "Set approved=false whenever corporate_action_detected=true, risk_flag != NONE, or sentiment strongly contradicts the trade.\n\n"
             f"HEADLINES:\n{headlines_block}\n"
         )
 
         try:
             result = await self._generate_structured(prompt, NewsSentimentResult)
-            updates: dict[str, Any] = {}
-            if not result.headlines and headlines:
-                updates["headlines"] = headlines
-            if result.risk_flag != "NONE" and result.approved:
-                updates["approved"] = False
-                updates["summary"] = (
-                    f"{result.summary} (Rejected due to risk_flag={result.risk_flag})"
-                ).strip()
-            return result.model_copy(update=updates) if updates else result
         except Exception as exc:
             logger.warning(
                 "News agent failed closed for %s: %s", trigger.symbol, exc
@@ -342,163 +447,252 @@ class MultiAgentPipeline:
                 summary=f"News agent failed closed: {exc}",
             )
 
+        updates: dict[str, Any] = {}
+        if not result.headlines and headlines:
+            updates["headlines"] = headlines
+
+        if result.corporate_action_detected:
+            reason = (
+                result.corporate_action_detail
+                or result.summary
+                or "Corporate action detected by News Agent"
+            )
+            await self._freeze_watchlist_stock(trigger, reason)
+            updates["approved"] = False
+            if result.risk_flag == "NONE":
+                updates["risk_flag"] = "ADVERSE_NEWS"
+            updates["summary"] = (
+                f"{result.summary} (Frozen & rejected: corporate action detected)"
+            ).strip()
+        elif (
+            trigger.trade_type == "SWING"
+            and result.days_to_earnings is not None
+            and result.days_to_earnings <= 3
+        ):
+            updates["approved"] = False
+            updates["risk_flag"] = "EARNINGS_IMMINENT"
+            updates["summary"] = (
+                f"{result.summary} (Rejected: SWING earnings in {result.days_to_earnings} day(s) <= 3)"
+            ).strip()
+        elif result.risk_flag != "NONE" and result.approved:
+            updates["approved"] = False
+            updates["summary"] = (
+                f"{result.summary} (Rejected due to risk_flag={result.risk_flag})"
+            ).strip()
+
+        return result.model_copy(update=updates) if updates else result
+
     @staticmethod
-    def _reject_risk(
-        reason: str,
+    def _build_risk_assessment(
         *,
-        daily_realized_pnl: float = 0.0,
-        open_positions_count: int = 0,
-        available_margin: float = 0.0,
-        risk_reward: float = 0.0,
+        approved: bool,
+        trade_type: TradeType,
+        product_type: ProductTypeStr,
+        quantity: int,
+        entry: float,
+        stop_loss: float,
+        target: float,
+        available_margin: float,
+        open_positions_count: int,
+        system_state: SystemStateRecord,
+        guard: AntiLossGuard,
+        rejection_reason: str | None = None,
     ) -> RiskAssessment:
+        metrics = guard.compute_metrics(
+            trade_type,
+            entry=entry,
+            stop_loss=stop_loss,
+            target=target,
+            qty=quantity,
+        )
+        risk_per_share = abs(entry - stop_loss)
+        reward_per_share = abs(target - entry)
+        raw_rr = (reward_per_share / risk_per_share) if risk_per_share > 0 else 0.0
+
         return RiskAssessment(
-            approved=False,
-            quantity=0,
-            capital_required=0.0,
-            risk_amount=0.0,
-            risk_reward=max(0.0, round(risk_reward, 2)),
+            approved=approved,
+            trade_type=trade_type.value,  # type: ignore[arg-type]
+            product_type=product_type,
+            quantity=max(0, quantity),
+            capital_required=round(max(0, quantity) * entry, 2),
+            risk_amount=round(max(0, quantity) * risk_per_share, 2),
+            risk_reward=max(0.0, round(raw_rr, 2)),
+            estimated_fees=metrics["fee"],
+            net_risk_reward=max(0.0, metrics["net_rr"]),
             available_margin=max(0.0, round(available_margin, 2)),
             open_positions_count=max(0, open_positions_count),
-            daily_realized_pnl=round(daily_realized_pnl, 2),
-            rejection_reason=reason,
+            daily_realized_pnl=round(float(system_state.daily_realized_pnl), 2),
+            consecutive_losses=max(0, int(system_state.consecutive_losses)),
+            rejection_reason=rejection_reason,
         )
 
-    async def _fetch_daily_realized_pnl(self) -> tuple[float, str | None]:
-        """Sum today's IST realized PnL from Supabase `executed_trades`."""
-        try:
-            sb = self._get_supabase()
-        except RuntimeError as exc:
-            logger.warning("Supabase unavailable for daily PnL check: %s", exc)
-            return 0.0, None
-
-        today_start_ist = now_ist().replace(hour=0, minute=0, second=0, microsecond=0)
-        try:
-            res = await asyncio.to_thread(
-                lambda: sb.table("executed_trades")
-                .select("pnl, status")
-                .gte("executed_at", today_start_ist.isoformat())
-                .execute()
-            )
-        except Exception as exc:
-            logger.warning("Failed to query daily realized PnL: %s", exc)
-            return 0.0, f"Failed to verify daily realized PnL: {exc}"
-
-        total_pnl = 0.0
-        for row in res.data or []:
-            if not isinstance(row, dict):
-                continue
-            status = row.get("status")
-            if status in ("CANCELLED", "FAILED"):
-                continue
-            try:
-                total_pnl += float(row.get("pnl") or 0.0)
-            except (TypeError, ValueError):
-                continue
-        return total_pnl, None
-
     async def _run_risk_manager(
-        self, trigger: ScannerTrigger, tech: TechnicalPrediction
+        self,
+        trigger: ScannerTrigger,
+        tech: TechnicalPrediction,
+        system_state: SystemStateRecord | None = None,
     ) -> RiskAssessment:
-        """Pure deterministic risk, geometry, RR, daily loss, and position-size checks."""
-        max_daily_loss = abs(float(getattr(self.settings, "max_daily_loss", 1500.0)))
-        daily_realized_pnl, pnl_err = await self._fetch_daily_realized_pnl()
-        if pnl_err is not None:
-            return self._reject_risk(pnl_err)
-
-        if daily_realized_pnl <= -max_daily_loss:
-            return self._reject_risk(
-                f"Daily loss limit reached (realized PnL {daily_realized_pnl:.2f} <= -{max_daily_loss:.2f})",
-                daily_realized_pnl=daily_realized_pnl,
-            )
-
+        """Gate 3 deterministic AntiLossGuard checks with fee-adjusted R:R."""
+        state = system_state or await self.groww_exec.get_system_state()
         open_positions = await self.groww_exec.get_open_positions()
         open_positions_count = len(open_positions)
-        max_open_positions = int(getattr(self.settings, "max_open_positions", 3))
-        if open_positions_count >= max_open_positions:
-            return self._reject_risk(
-                f"Max open positions reached ({open_positions_count} >= {max_open_positions})",
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-            )
+        available_margin = float(await self.groww_exec.get_available_margin())
+
+        trade_type_enum = TradeType(trigger.trade_type)
+        product_type: ProductTypeStr = (
+            "CNC" if trade_type_enum == TradeType.SWING else "MIS"
+        )
+        risk_cfg = RiskConfig.from_settings(
+            self.settings, current_equity=float(state.account_equity)
+        )
+        guard = AntiLossGuard(risk_cfg)
 
         entry = float(tech.entry_price)
         sl = float(tech.stop_loss)
         target = float(tech.target_price)
 
         if tech.side == "BUY" and not (sl < entry < target):
-            return self._reject_risk(
-                f"Invalid BUY price geometry (SL={sl:.2f}, Entry={entry:.2f}, Target={target:.2f})",
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-            )
-        if tech.side == "SELL" and not (target < entry < sl):
-            return self._reject_risk(
-                f"Invalid SELL price geometry (Target={target:.2f}, Entry={entry:.2f}, SL={sl:.2f})",
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-            )
-
-        risk_per_share = abs(entry - sl)
-        reward_per_share = abs(target - entry)
-        if risk_per_share <= 0.0:
-            return self._reject_risk(
-                "Zero risk per share (entry equals stop_loss)",
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-            )
-
-        raw_rr = reward_per_share / risk_per_share
-        if raw_rr + 1e-9 < MIN_RISK_REWARD:
-            return self._reject_risk(
-                f"Risk-reward {raw_rr:.2f} below minimum {MIN_RISK_REWARD:.1f}",
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
-                risk_reward=raw_rr,
-            )
-
-        available_margin = float(await self.groww_exec.get_available_margin())
-        risk_per_trade_pct = float(getattr(self.settings, "risk_per_trade_pct", 1.0))
-        max_capital_per_trade = float(
-            getattr(self.settings, "max_capital_per_trade", 10000.0)
-        )
-
-        max_risk_budget = min(
-            available_margin * (risk_per_trade_pct / 100.0),
-            max_daily_loss,
-        )
-        qty_by_risk = int(max_risk_budget // risk_per_share)
-        qty_by_cap = int(min(max_capital_per_trade, available_margin) // entry)
-        qty = min(qty_by_risk, qty_by_cap)
-
-        if qty < 1:
-            return self._reject_risk(
-                (
-                    f"Calculated quantity < 1 (qty_by_risk={qty_by_risk}, "
-                    f"qty_by_cap={qty_by_cap}, margin={available_margin:.2f}, "
-                    f"risk_budget={max_risk_budget:.2f}, risk_per_share={risk_per_share:.2f})"
-                ),
-                daily_realized_pnl=daily_realized_pnl,
-                open_positions_count=open_positions_count,
+            return self._build_risk_assessment(
+                approved=False,
+                trade_type=trade_type_enum,
+                product_type=product_type,
+                quantity=0,
+                entry=entry,
+                stop_loss=sl,
+                target=target,
                 available_margin=available_margin,
-                risk_reward=raw_rr,
+                open_positions_count=open_positions_count,
+                system_state=state,
+                guard=guard,
+                rejection_reason=(
+                    f"Invalid BUY price geometry (SL={sl:.2f}, Entry={entry:.2f}, Target={target:.2f})"
+                ),
             )
 
-        return RiskAssessment(
+        if tech.side == "SELL" and not (target < entry < sl):
+            return self._build_risk_assessment(
+                approved=False,
+                trade_type=trade_type_enum,
+                product_type=product_type,
+                quantity=0,
+                entry=entry,
+                stop_loss=sl,
+                target=target,
+                available_margin=available_margin,
+                open_positions_count=open_positions_count,
+                system_state=state,
+                guard=guard,
+                rejection_reason=(
+                    f"Invalid SELL price geometry (Target={target:.2f}, Entry={entry:.2f}, SL={sl:.2f})"
+                ),
+            )
+
+        is_ep = bool(tech.is_episodic_pivot or trigger.is_episodic_pivot)
+        adr_ref = (
+            float(trigger.atr_14)
+            if is_ep and trigger.atr_14 > 0
+            else float(trigger.adr_points)
+        )
+
+        is_valid, reason, qty = guard.validate_proposal(
+            trade_type_enum,
+            entry=entry,
+            stop_loss=sl,
+            target=target,
+            adr_points=adr_ref,
+            daily_realized_loss=max(0.0, -float(state.daily_realized_pnl)),
+            consecutive_losses=int(state.consecutive_losses),
+            open_positions=open_positions_count,
+            is_episodic_pivot=is_ep,
+            daily_swing_entries=int(state.daily_swing_entries),
+            daily_intraday_entries=int(state.daily_intraday_entries),
+            peak_equity=float(state.peak_equity),
+            current_equity=float(state.account_equity),
+        )
+
+        if not is_valid:
+            return self._build_risk_assessment(
+                approved=False,
+                trade_type=trade_type_enum,
+                product_type=product_type,
+                quantity=0,
+                entry=entry,
+                stop_loss=sl,
+                target=target,
+                available_margin=available_margin,
+                open_positions_count=open_positions_count,
+                system_state=state,
+                guard=guard,
+                rejection_reason=reason,
+            )
+
+        if (
+            not getattr(self.settings, "paper_trading", True)
+            and product_type == "CNC"
+            and (qty * entry) > available_margin
+        ):
+            return self._build_risk_assessment(
+                approved=False,
+                trade_type=trade_type_enum,
+                product_type=product_type,
+                quantity=0,
+                entry=entry,
+                stop_loss=sl,
+                target=target,
+                available_margin=available_margin,
+                open_positions_count=open_positions_count,
+                system_state=state,
+                guard=guard,
+                rejection_reason=(
+                    f"Insufficient live CNC cash (need ₹{qty * entry:.2f}, available ₹{available_margin:.2f})"
+                ),
+            )
+
+        return self._build_risk_assessment(
             approved=True,
+            trade_type=trade_type_enum,
+            product_type=product_type,
             quantity=qty,
-            capital_required=round(qty * entry, 2),
-            risk_amount=round(qty * risk_per_share, 2),
-            risk_reward=round(raw_rr, 2),
-            available_margin=round(available_margin, 2),
+            entry=entry,
+            stop_loss=sl,
+            target=target,
+            available_margin=available_margin,
             open_positions_count=open_positions_count,
-            daily_realized_pnl=round(daily_realized_pnl, 2),
+            system_state=state,
+            guard=guard,
             rejection_reason=None,
         )
 
     async def evaluate_trigger(
         self, trigger: ScannerTrigger
     ) -> TradeProposalRecord | None:
-        """Run AI agents + Risk Manager and persist approved proposal in Supabase."""
+        """Run Operational Safety, AI agents, and Gate 3 Risk Manager; persist proposal."""
+        system_state = await self.groww_exec.get_system_state()
+        if system_state.trading_mode != "ACTIVE":
+            logger.info(
+                "Trigger ignored for %s: system trading_mode=%s (reason=%s)",
+                trigger.symbol,
+                system_state.trading_mode,
+                system_state.paused_reason,
+            )
+            return None
+
+        if await self._has_duplicate_active_order(trigger.symbol):
+            logger.info(
+                "Trigger rejected for %s: duplicate pending proposal or open position exists.",
+                trigger.symbol,
+            )
+            return None
+
+        if trigger.trade_type == "SWING":
+            nifty_above_20, _ = self.upstox_feed.get_nifty_regime()
+            if not nifty_above_20:
+                logger.info(
+                    "Swing trigger rejected for %s: Nifty 50 below 20 EMA (Market Regime Kill-Switch).",
+                    trigger.symbol,
+                )
+                return None
+
         tech, news = await asyncio.gather(
             self._run_technical_agent(trigger),
             self._run_news_agent(trigger),
@@ -521,7 +715,7 @@ class MultiAgentPipeline:
             )
             return None
 
-        risk = await self._run_risk_manager(trigger, tech)
+        risk = await self._run_risk_manager(trigger, tech, system_state=system_state)
         if not risk.approved:
             logger.info(
                 "Proposal rejected by Risk Manager for %s: %s",
@@ -539,17 +733,28 @@ class MultiAgentPipeline:
         ttl_seconds = int(getattr(self.settings, "proposal_ttl_seconds", 60))
         expires_at = now_utc() + timedelta(seconds=ttl_seconds)
 
+        strategy_name = tech.strategy_name or trigger.strategy_name
+        adr_points = round(
+            float(trigger.adr_points if trigger.adr_points > 0 else trigger.atr_14), 2
+        )
+
         insert_row = {
             "symbol": trigger.symbol,
             "isin": trigger.isin,
             "upstox_key": trigger.upstox_key,
             "groww_symbol": trigger.groww_symbol,
             "side": tech.side,
+            "trade_type": risk.trade_type,
+            "product_type": risk.product_type,
+            "strategy_name": strategy_name,
             "quantity": risk.quantity,
             "entry_price": round(float(tech.entry_price), 2),
             "stop_loss": round(float(tech.stop_loss), 2),
             "target_price": round(float(tech.target_price), 2),
             "risk_reward": risk.risk_reward,
+            "estimated_fees": risk.estimated_fees,
+            "net_risk_reward": risk.net_risk_reward,
+            "adr_points": adr_points,
             "status": "PENDING_APPROVAL",
             "agent_reasoning": reasoning.model_dump(mode="json"),
             "expires_at": expires_at.isoformat(),
@@ -580,14 +785,16 @@ class MultiAgentPipeline:
 
         proposal = TradeProposalRecord.model_validate(row_payload)
         logger.info(
-            "Trade proposal %s created for %s (%s qty=%d entry=%.2f sl=%.2f target=%.2f RR=%.2f)",
+            "Trade proposal %s created for %s (%s %s [%s] qty=%d entry=%.2f sl=%.2f target=%.2f netRR=%.2f)",
             proposal.id,
             proposal.symbol,
             proposal.side,
+            proposal.product_type,
+            proposal.strategy_name,
             proposal.quantity,
             proposal.entry_price,
             proposal.stop_loss,
             proposal.target_price,
-            proposal.risk_reward,
+            proposal.net_risk_reward or 0.0,
         )
         return proposal

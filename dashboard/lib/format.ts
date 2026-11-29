@@ -1,3 +1,5 @@
+import type { ProductType, TradeType } from "@/lib/types";
+
 const INR_FORMATTER = new Intl.NumberFormat("en-IN", {
   style: "currency",
   currency: "INR",
@@ -110,4 +112,35 @@ export function getErrorMessage(error: unknown, fallback = "Unexpected error"): 
   if (error instanceof Error && error.message) return error.message;
   if (typeof error === "string" && error.trim()) return error;
   return fallback;
+}
+
+/**
+ * Resolves round-trip Groww fees using explicit value or Rulebook defaults (₹39.70 CNC / ₹13.20 MIS).
+ */
+export function resolveEstimatedFees(
+  estimatedFees?: number | null,
+  tradeType?: TradeType | null,
+  productType?: ProductType | null
+): number {
+  if (estimatedFees !== undefined && estimatedFees !== null && Number.isFinite(Number(estimatedFees))) {
+    return Number(estimatedFees);
+  }
+  const isSwing = tradeType === "SWING" || productType === "CNC";
+  return isSwing ? 39.7 : 13.2;
+}
+
+/**
+ * Computes net Risk:Reward after round-trip fees from entry/SL/target/qty.
+ */
+export function computeNetRiskReward(
+  entryPrice: number,
+  stopLoss: number,
+  targetPrice: number,
+  quantity: number,
+  estimatedFees: number
+): number | null {
+  const risk = Math.abs(entryPrice - stopLoss) * quantity;
+  if (!Number.isFinite(risk) || risk <= 0) return null;
+  const reward = Math.abs(targetPrice - entryPrice) * quantity;
+  return Math.max(0, (reward - estimatedFees) / risk);
 }

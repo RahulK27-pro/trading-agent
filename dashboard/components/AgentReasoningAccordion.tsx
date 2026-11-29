@@ -29,6 +29,7 @@ export function AgentReasoningAccordion({
   const technical = reasoning?.technical;
   const news = reasoning?.news;
   const risk = reasoning?.risk;
+  const strategyName = technical?.strategy_name || scanner?.strategy_name;
 
   const hasAnySection = Boolean(scanner || technical || news || risk);
   if (!hasAnySection) {
@@ -42,9 +43,14 @@ export function AgentReasoningAccordion({
         onClick={() => setOpen((prev) => !prev)}
         className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-semibold text-slate-300 transition hover:text-white"
       >
-        <span className="flex items-center gap-2">
+        <span className="flex flex-wrap items-center gap-2">
           <Cpu className="h-3.5 w-3.5 text-emerald-400" />
           <span>Agent Reasoning</span>
+          {strategyName && (
+            <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[11px] font-medium text-violet-300">
+              {strategyName}
+            </span>
+          )}
           {technical?.confidence !== undefined && (
             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300 tabular-nums">
               {Math.round(technical.confidence * 100)}% conf
@@ -117,7 +123,19 @@ export function AgentReasoningAccordion({
                   <Newspaper className="h-3.5 w-3.5" />
                   News &amp; Headlines
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {news.days_to_earnings !== undefined &&
+                    news.days_to_earnings !== null && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+                          news.days_to_earnings <= 3
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        Earnings {news.days_to_earnings}d
+                      </span>
+                    )}
                   {news.sentiment && (
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200">
                       {news.sentiment}
@@ -139,6 +157,11 @@ export function AgentReasoningAccordion({
               {news.summary && (
                 <p className="mb-2 leading-relaxed text-slate-300">
                   {news.summary}
+                </p>
+              )}
+              {news.corporate_action_detected && (
+                <p className="mb-2 rounded bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300">
+                  Corporate action: {news.corporate_action_detail || "Detected"}
                 </p>
               )}
               {Array.isArray(news.headlines) && news.headlines.length > 0 && (
@@ -205,6 +228,22 @@ export function AgentReasoningAccordion({
                     {risk.open_positions_count ?? "—"}
                   </span>
                 </div>
+                {risk.estimated_fees !== undefined && (
+                  <div>
+                    Est. Fees:{" "}
+                    <span className="text-amber-300">
+                      {formatInr(risk.estimated_fees)}
+                    </span>
+                  </div>
+                )}
+                {risk.net_risk_reward !== undefined && (
+                  <div>
+                    Net R:R:{" "}
+                    <span className="text-sky-300">
+                      1 : {Number(risk.net_risk_reward).toFixed(2)}
+                    </span>
+                  </div>
+                )}
               </div>
               {risk.rejection_reason && (
                 <p className="mt-2 rounded bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300">
@@ -217,16 +256,26 @@ export function AgentReasoningAccordion({
           {/* Quant Scanner */}
           {scanner && (
             <div className="rounded-lg border border-slate-800/80 bg-[#0f172a]/70 p-3">
-              <div className="mb-2 flex items-center justify-between">
+              <div className="mb-2 flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-semibold text-violet-300">
                   <BarChart3 className="h-3.5 w-3.5" />
                   Quant Scanner
                 </span>
-                {scanner.volume_ratio !== undefined && (
-                  <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 tabular-nums">
-                    Vol {scanner.volume_ratio.toFixed(2)}x
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {scanner.strategy_name && (
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                      {scanner.strategy_name}
+                    </span>
+                  )}
+                  {(scanner.rvol !== undefined ||
+                    scanner.volume_ratio !== undefined) && (
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200 tabular-nums">
+                      {scanner.rvol !== undefined
+                        ? `RVOL ${scanner.rvol.toFixed(2)}x`
+                        : `Vol ${scanner.volume_ratio?.toFixed(2)}x`}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="mb-2 grid grid-cols-3 gap-2 text-[11px] text-slate-400 tabular-nums">
                 <div>
@@ -253,12 +302,45 @@ export function AgentReasoningAccordion({
                     {scanner.rsi_14 !== undefined ? scanner.rsi_14.toFixed(1) : "—"}
                   </span>
                 </div>
-                <div className="col-span-2">
+                <div>
                   Vol:{" "}
                   <span className="text-slate-200">
                     {scanner.volume !== undefined ? formatNumber(scanner.volume) : "—"}
                   </span>
                 </div>
+                {scanner.rvol !== undefined && (
+                  <div>
+                    RVOL:{" "}
+                    <span className="text-slate-200">
+                      {scanner.rvol.toFixed(2)}x
+                    </span>
+                  </div>
+                )}
+                {scanner.adr_pct !== undefined && (
+                  <div>
+                    ADR%:{" "}
+                    <span className="text-slate-200">
+                      {scanner.adr_pct.toFixed(2)}%
+                    </span>
+                  </div>
+                )}
+                {scanner.gap_pct !== undefined && (
+                  <div>
+                    Gap%:{" "}
+                    <span
+                      className={
+                        scanner.gap_pct > 0
+                          ? "text-emerald-300"
+                          : scanner.gap_pct < 0
+                          ? "text-rose-300"
+                          : "text-slate-200"
+                      }
+                    >
+                      {scanner.gap_pct >= 0 ? "+" : ""}
+                      {scanner.gap_pct.toFixed(2)}%
+                    </span>
+                  </div>
+                )}
               </div>
               {Array.isArray(scanner.reasons) && scanner.reasons.length > 0 && (
                 <ul className="space-y-1 text-[11px] text-slate-400">

@@ -22,9 +22,11 @@
 
 | Time (IST) | Job / Component | Behavior |
 | :--- | :--- | :--- |
-| **08:45 AM** | `symbol_sync.py` + `groww_exec.py` | Download daily Upstox NSE JSON (`NSE.json.gz`) and Groww instrument CSV; match active Supabase `watchlist` stocks by `isin` to populate `upstox_key` and `groww_symbol`; refresh Groww TOTP session via `pyotp`. |
-| **09:15 AM** | `upstox_feed.py` + `engine` | Open Upstox WebSocket v3 for all active `watchlist` `upstox_key`s plus `NSE_INDEX|Nifty 50`; aggregate 1-min and 5-min OHLCV candles (`collections.deque`) and evaluate `quant_scanner` on every closed 1-min candle. |
-| **03:30 PM** | `scheduler.py` | Gracefully close Upstox WebSocket, mark lingering `PENDING_APPROVAL` rows as `EXPIRED`, record EOD paper/live PnL summary, and idle overnight. |
+| **08:45 AM** | `scheduler.py` + `broker/*` | Step 0: NSE Holiday/Weekend check. Step 1: Sync Upstox NSE JSON & Groww CSV by ISIN (`watchlist`), refresh Groww TOTP, pre-cache 200-day daily indicators (`ADR%`, `ADR pts`, `ATR(14)`, `5/10/20/50/150/200 DMAs`, `52W High`, `RSI(2)`, Nifty `20/50 EMA`). Step 2: Broker-Wins reconciliation + Deposit/Withdrawal 2% variance detector (pauses `system_state` + alerts Telegram). |
+| **09:15 AM** | `upstox_feed.py` + `engine` | Open Upstox WebSocket v3 for active `watchlist` keys + `NSE_INDEX|Nifty 50`; record `09:15–09:30` ORH/ORL & RVOL; run 4-Gate pipeline (`Gate 1: TradeClassifier` → `Gate 2: Quant + Gemini 3.5 Flash` → `Gate 3: AntiLossGuard` → `Gate 4: Approval`). |
+| **09:25–15:20** | `scheduler.py` | Every 1 min: check **Breakeven Lock** (`+1.5R` MIS / `+5%` CNC) and **90-min Intraday Time Stop**. |
+| **03:05 PM** | `scheduler.py` + `groww_exec.py` | Force square-off all open `MIS` (`INTRADAY`) positions before Groww's auto square-off penalty. |
+| **03:30 PM** | `scheduler.py` | Close Upstox WS, expire lingering `PENDING_APPROVAL` rows, check 10-day Swing time stops (`< +3%`), snapshot `last_close_equity` & `peak_equity` to `system_state`, and alert Telegram EOD summary. |
 
 ---
 
@@ -253,11 +255,25 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_allowed_user_id: int = 0
 
-    max_capital_per_trade: float = 10000.0
-    max_daily_loss: float = 1500.0
-    max_open_positions: int = 3
+    total_capital: float = 2000.0
+    max_cnc_capital: float = 1900.0
+    max_mis_capital: float = 3800.0
+    max_capital_per_trade: float = 3800.0
+    max_risk_per_trade: float = 60.0
+    max_daily_loss: float = 100.0
+    max_open_positions: int = 1
+    scaling_equity_threshold: float = 10000.0
     max_slippage_pct: float = 0.3
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: float = 3.0
+    min_stock_price: float = 100.0
+    max_stock_price: float = 1850.0
+    min_avg_daily_volume: int = 500000
+    cnc_round_trip_fee: float = 39.70
+    mis_round_trip_fee: float = 13.20
+    max_fee_to_profit_ratio: float = 0.20
+    drawdown_pause_pct: float = 15.0
+    equity_variance_pause_pct: float = 2.0
+
     proposal_ttl_seconds: int = 60
     cooldown_minutes: int = 15
 ```

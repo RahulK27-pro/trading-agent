@@ -4,16 +4,21 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, RefreshCw, Search } from "lucide-react";
 import { AgentReasoningAccordion } from "@/components/AgentReasoningAccordion";
 import {
+  BreakevenBadge,
   ModeBadge,
   ProposalStatusBadge,
   SideBadge,
+  StrategyBadge,
   TradeStatusBadge,
+  TradeTypeBadge,
 } from "@/components/StatusBadges";
 import {
+  computeNetRiskReward,
   formatInr,
   formatIstDateTime,
   formatSignedInr,
   getErrorMessage,
+  resolveEstimatedFees,
 } from "@/lib/format";
 import { getSupabaseClient } from "@/lib/supabase";
 import type {
@@ -233,76 +238,111 @@ export default function AuditLogsPage() {
           </div>
         ) : (
           <div className="space-y-3">
-            {filteredProposals.map((proposal) => (
-              <article
-                key={proposal.id}
-                className="space-y-3 rounded-xl border border-slate-800 bg-[#0f172a] p-4"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-base font-bold text-white">
-                        {proposal.symbol}
-                      </span>
-                      <SideBadge side={proposal.side} />
-                      <ProposalStatusBadge status={proposal.status} />
-                      {proposal.decided_via && (
-                        <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
-                          via {proposal.decided_via}
+            {filteredProposals.map((proposal) => {
+              const tradeType =
+                proposal.trade_type ??
+                proposal.agent_reasoning?.risk?.trade_type ??
+                proposal.agent_reasoning?.scanner?.trade_type;
+              const productType =
+                proposal.product_type ??
+                proposal.agent_reasoning?.risk?.product_type;
+              const strategyName =
+                proposal.strategy_name ??
+                proposal.agent_reasoning?.technical?.strategy_name ??
+                proposal.agent_reasoning?.scanner?.strategy_name;
+              const estimatedFees = resolveEstimatedFees(
+                proposal.estimated_fees ??
+                  proposal.agent_reasoning?.risk?.estimated_fees,
+                tradeType,
+                productType
+              );
+              const netRiskReward =
+                proposal.net_risk_reward ??
+                proposal.agent_reasoning?.risk?.net_risk_reward ??
+                proposal.risk_reward;
+
+              return (
+                <article
+                  key={proposal.id}
+                  className="space-y-3 rounded-xl border border-slate-800 bg-[#0f172a] p-4"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-base font-bold text-white">
+                          {proposal.symbol}
                         </span>
-                      )}
+                        <SideBadge side={proposal.side} />
+                        <TradeTypeBadge
+                          tradeType={tradeType}
+                          productType={productType}
+                        />
+                        <StrategyBadge strategy={strategyName} />
+                        <ProposalStatusBadge status={proposal.status} />
+                        {proposal.decided_via && (
+                          <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                            via {proposal.decided_via}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 tabular-nums">
+                        Created {formatIstDateTime(proposal.created_at)}
+                        {proposal.decided_at &&
+                          ` • Decided ${formatIstDateTime(proposal.decided_at)}`}
+                      </p>
                     </div>
-                    <p className="text-xs text-slate-400 tabular-nums">
-                      Created {formatIstDateTime(proposal.created_at)}
-                      {proposal.decided_at &&
-                        ` • Decided ${formatIstDateTime(proposal.decided_at)}`}
-                    </p>
+
+                    <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
+                      <div>
+                        <span className="text-slate-400">Qty: </span>
+                        <span className="font-semibold text-white">
+                          {proposal.quantity}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Entry: </span>
+                        <span className="font-semibold text-white">
+                          {formatInr(proposal.entry_price)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">SL: </span>
+                        <span className="font-semibold text-rose-400">
+                          {formatInr(proposal.stop_loss)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">TGT: </span>
+                        <span className="font-semibold text-emerald-400">
+                          {formatInr(proposal.target_price)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Net R:R </span>
+                        <span className="font-semibold text-sky-300">
+                          1:{Number(netRiskReward).toFixed(2)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Fees: </span>
+                        <span className="font-semibold text-amber-300">
+                          {formatInr(estimatedFees)}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
-                    <div>
-                      <span className="text-slate-400">Qty: </span>
-                      <span className="font-semibold text-white">
-                        {proposal.quantity}
-                      </span>
+                  {proposal.rejection_reason && (
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                      <span className="font-semibold">Reason: </span>
+                      {proposal.rejection_reason}
                     </div>
-                    <div>
-                      <span className="text-slate-400">Entry: </span>
-                      <span className="font-semibold text-white">
-                        {formatInr(proposal.entry_price)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">SL: </span>
-                      <span className="font-semibold text-rose-400">
-                        {formatInr(proposal.stop_loss)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">TGT: </span>
-                      <span className="font-semibold text-emerald-400">
-                        {formatInr(proposal.target_price)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-400">R:R </span>
-                      <span className="font-semibold text-sky-300">
-                        1:{Number(proposal.risk_reward).toFixed(2)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                  )}
 
-                {proposal.rejection_reason && (
-                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                    <span className="font-semibold">Reason: </span>
-                    {proposal.rejection_reason}
-                  </div>
-                )}
-
-                <AgentReasoningAccordion reasoning={proposal.agent_reasoning} />
-              </article>
-            ))}
+                  <AgentReasoningAccordion reasoning={proposal.agent_reasoning} />
+                </article>
+              );
+            })}
           </div>
         )
       ) : filteredTrades.length === 0 ? (
@@ -315,12 +355,12 @@ export default function AuditLogsPage() {
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-800 bg-[#070b14]/60 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <th className="px-4 py-3">Symbol / Order ID</th>
+                  <th className="px-4 py-3">Symbol / Strategy</th>
                   <th className="px-4 py-3">Side / Qty</th>
                   <th className="px-4 py-3">Entry / Exit</th>
-                  <th className="px-4 py-3">SL / Target</th>
-                  <th className="px-4 py-3">Mode</th>
-                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">SL / TGT / Net R:R</th>
+                  <th className="px-4 py-3">Mode / Fees</th>
+                  <th className="px-4 py-3">Status / Exit Reason</th>
                   <th className="px-4 py-3 text-right">PnL</th>
                   <th className="px-4 py-3 text-right">Timestamp</th>
                 </tr>
@@ -328,16 +368,36 @@ export default function AuditLogsPage() {
               <tbody className="divide-y divide-slate-800/80">
                 {filteredTrades.map((trade) => {
                   const pnlNum = Number(trade.pnl || 0);
+                  const estimatedFees = resolveEstimatedFees(
+                    trade.estimated_fees,
+                    trade.trade_type,
+                    trade.product_type
+                  );
+                  const netRiskReward = computeNetRiskReward(
+                    Number(trade.entry_price),
+                    Number(trade.stop_loss),
+                    Number(trade.target_price),
+                    Number(trade.quantity),
+                    estimatedFees
+                  );
                   return (
                     <tr
                       key={trade.id}
                       className="transition hover:bg-[#162036]/60"
                     >
                       <td className="px-4 py-3">
-                        <div className="font-semibold text-white">
-                          {trade.symbol}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-white">
+                            {trade.symbol}
+                          </span>
+                          <TradeTypeBadge
+                            tradeType={trade.trade_type}
+                            productType={trade.product_type}
+                          />
+                          <StrategyBadge strategy={trade.strategy_name} />
+                          <BreakevenBadge locked={trade.breakeven_locked} />
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500">
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-500">
                           {trade.groww_order_id || "—"}
                         </div>
                       </td>
@@ -367,12 +427,25 @@ export default function AuditLogsPage() {
                         <div className="text-emerald-400">
                           TGT: {formatInr(trade.target_price)}
                         </div>
+                        {netRiskReward !== null && (
+                          <div className="text-sky-300">
+                            Net R:R 1:{netRiskReward.toFixed(2)}
+                          </div>
+                        )}
                       </td>
-                      <td className="px-4 py-3">
+                      <td className="px-4 py-3 text-xs tabular-nums">
                         <ModeBadge isPaper={trade.is_paper_trade} />
+                        <div className="mt-1 text-amber-300">
+                          Fees: {formatInr(estimatedFees)}
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <TradeStatusBadge status={trade.status} />
+                        {trade.exit_reason && (
+                          <div className="mt-1 max-w-[180px] text-[11px] text-slate-300">
+                            {trade.exit_reason}
+                          </div>
+                        )}
                       </td>
                       <td
                         className={`px-4 py-3 text-right font-bold tabular-nums ${

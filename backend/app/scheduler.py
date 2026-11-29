@@ -1,26 +1,58 @@
-"""APScheduler daily market lifecycle orchestration (IST Mon-Fri 08:45 / 09:15 / 15:30)."""
+"""APScheduler daily market lifecycle orchestration (IST Mon-Fri 08:45 / 09:15 / 09:25-15:25 / 15:05 / 15:30)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from supabase import Client
 
-from app.broker import GrowwExecutor, UpstoxFeedManager, sync_watchlist_symbols
-from app.db import get_supabase, now_ist, now_utc
+from app.broker import (
+    GrowwExecutor,
+    UpstoxFeedManager,
+    is_nse_trading_day,
+    sync_watchlist_symbols,
+)
+from app.db import IST, get_supabase, now_ist, now_utc
 
 logger = logging.getLogger(__name__)
 
 StatusNotifyCallback = Callable[[str], Awaitable[None]]
 
 
+def _parse_dt_utc(value: Any) -> datetime | None:
+    """Parse an ISO timestamp string or datetime into a timezone-aware UTC datetime."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def _count_trading_days_held(entry_date: date, current_date: date) -> int:
+    """Count NSE trading days strictly after ``entry_date`` up to ``current_date``."""
+    if current_date <= entry_date:
+        return 0
+    count = 0
+    cursor = entry_date + timedelta(days=1)
+    while cursor <= current_date:
+        is_trading, _ = is_nse_trading_day(cursor, fetch_remote=False)
+        if is_trading:
+            count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
 class MarketScheduler:
-    """Manages pre-market prep, market open feed, EOD closeout, and mid-day recovery."""
+    """Manages pre-market prep, market open feed, position monitoring, square-off, and EOD closeout."""
 
     def __init__(
         self,
@@ -60,6 +92,26 @@ class MarketScheduler:
         except Exception as exc:
             logger.warning("Status notification callback failed: %s", exc)
 
+    async def _load_watchlist_key_map(self) -> dict[str, str]:
+        """Return ``{SYMBOL: upstox_key}`` mapping from active/all watchlist rows."""
+        try:
+            sb = self._get_supabase()
+            res = await asyncio.to_thread(
+                lambda: sb.table("watchlist")
+                .select("symbol, upstox_key")
+                .execute()
+            )
+            mapping: dict[str, str] = {}
+            for row in res.data or []:
+                if isinstance(row, dict) and row.get("symbol") and row.get("upstox_key"):
+                    mapping[str(row["symbol"]).strip().upper()] = str(
+                        row["upstox_key"]
+                    ).strip()
+            return mapping
+        except Exception as exc:
+            logger.debug("Failed to load watchlist key map: %s", exc)
+            return {}
+
     async def get_active_watchlist_count(self) -> int:
         """Return count of active rows in Supabase `watchlist`."""
         try:
@@ -78,8 +130,27 @@ class MarketScheduler:
             return 0
 
     async def pre_market_prep(self) -> None:
-        """08:45 IST job: sync Upstox/Groww symbols and refresh Groww TOTP session."""
-        logger.info("Running pre-market prep (symbol sync + Groww TOTP refresh)...")
+        """08:45 IST job: holiday guard, daily reset, ISIN sync, daily stats, reconciliation, variance check."""
+        today_ist = now_ist().date()
+        is_trading, reason = is_nse_trading_day(today_ist)
+        if not is_trading:
+            logger.info("Pre-market prep skipped (%s: %s).", today_ist.isoformat(), reason)
+            return
+
+        logger.info("Running pre-market prep for %s...", today_ist.isoformat())
+
+        state = await self._groww_exec.get_system_state()
+        state_reset_updates: dict[str, Any] = {
+            "daily_realized_pnl": 0.0,
+            "consecutive_losses": 0,
+            "daily_swing_entries": 0,
+            "daily_intraday_entries": 0,
+            "last_trading_date": today_ist.isoformat(),
+        }
+        if state.trading_mode == "LOCKED_DAILY":
+            state_reset_updates["trading_mode"] = "ACTIVE"
+        state = await self._groww_exec.update_system_state(state_reset_updates)
+
         try:
             sb = self._get_supabase()
             counts = await sync_watchlist_symbols(supabase_client=sb)
@@ -93,22 +164,86 @@ class MarketScheduler:
         except Exception as exc:
             logger.exception("Pre-market Groww refresh failed: %s", exc)
 
+        try:
+            sb = self._get_supabase()
+            wl_res = await asyncio.to_thread(
+                lambda: sb.table("watchlist")
+                .select("symbol, upstox_key")
+                .eq("is_active", True)
+                .execute()
+            )
+            symbols_by_key = {
+                str(r["upstox_key"]).strip(): str(r["symbol"]).strip()
+                for r in (wl_res.data or [])
+                if isinstance(r, dict) and r.get("upstox_key") and r.get("symbol")
+            }
+            refreshed = await self._upstox_feed.refresh_daily_stats(symbols_by_key)
+            logger.info("Pre-market daily stats cached for %d keys.", len(refreshed))
+        except Exception as exc:
+            logger.exception("Pre-market daily stats refresh failed: %s", exc)
+
+        try:
+            reconcile_res = await self._groww_exec.reconcile_with_groww()
+            logger.info("Pre-market Groww reconciliation: %s", reconcile_res)
+        except Exception as exc:
+            logger.exception("Pre-market Groww reconciliation failed: %s", exc)
+
+        try:
+            current_equity = await self._groww_exec.get_account_equity()
+            last_close = float(state.last_close_equity)
+            threshold_pct = float(
+                getattr(self.settings, "equity_variance_pause_pct", 2.0)
+            )
+            if last_close > 0:
+                variance_pct = abs(current_equity - last_close) / last_close * 100.0
+                if variance_pct > threshold_pct:
+                    pause_reason = (
+                        f"Unexplained equity variance {variance_pct:.2f}% (> {threshold_pct:.1f}%): "
+                        f"current=INR {current_equity:.2f}, last_close=INR {last_close:.2f}"
+                    )
+                    await self._groww_exec.update_system_state(
+                        {
+                            "trading_mode": "PAUSED",
+                            "paused_reason": pause_reason,
+                        }
+                    )
+                    logger.warning("Deposit/Withdrawal detector triggered: %s", pause_reason)
+                    await self._notify(f"⚠️ SYSTEM PAUSED (Deposit/Withdrawal Check): {pause_reason}")
+        except Exception as exc:
+            logger.exception("Pre-market equity variance check failed: %s", exc)
+
     async def market_open(self) -> None:
-        """09:15 IST job: subscribe Upstox WebSocket v3 to active watchlist keys."""
+        """09:15 IST job: subscribe Upstox WebSocket v3 if trading day and not PAUSED."""
+        today_ist = now_ist().date()
+        is_trading, reason = is_nse_trading_day(today_ist)
+        if not is_trading:
+            logger.info("Market open skipped (%s: %s).", today_ist.isoformat(), reason)
+            return
+
+        state = await self._groww_exec.get_system_state()
+        if state.trading_mode == "PAUSED":
+            logger.warning(
+                "Market open skipped: system_state is PAUSED (%s).",
+                state.paused_reason or "no reason specified",
+            )
+            return
+
         logger.info("Starting market session (09:15 IST)...")
         keys: list[str] = []
         try:
             sb = self._get_supabase()
             res = await asyncio.to_thread(
                 lambda: sb.table("watchlist")
-                .select("upstox_key")
+                .select("upstox_key, is_frozen")
                 .eq("is_active", True)
                 .execute()
             )
             keys = [
                 str(row["upstox_key"]).strip()
                 for row in (res.data or [])
-                if isinstance(row, dict) and row.get("upstox_key")
+                if isinstance(row, dict)
+                and row.get("upstox_key")
+                and not row.get("is_frozen", False)
             ]
         except Exception as exc:
             logger.exception("Failed to fetch watchlist upstox_keys at market open: %s", exc)
@@ -117,8 +252,181 @@ class MarketScheduler:
         self._market_session_active = True
         logger.info("Market session active with %d watchlist keys.", len(keys))
 
+    async def _scheduled_monitor_open_positions(self) -> None:
+        current_ist = now_ist()
+        is_trading, _ = is_nse_trading_day(current_ist.date())
+        if not is_trading:
+            return
+        if not (time(9, 25) <= current_ist.time() <= time(15, 25)):
+            return
+        await self.monitor_open_positions()
+
+    async def monitor_open_positions(self) -> None:
+        """1-min position monitor: Paper SL/Target, Breakeven Lock, and 90m Intraday Time Stop."""
+        try:
+            sb = self._get_supabase()
+            res = await asyncio.to_thread(
+                lambda: sb.table("executed_trades")
+                .select("*")
+                .eq("status", "OPEN")
+                .execute()
+            )
+            open_trades = list(res.data or [])
+        except Exception as exc:
+            logger.warning("Failed to fetch open trades for monitoring: %s", exc)
+            return
+
+        if not open_trades:
+            return
+
+        key_map = await self._load_watchlist_key_map()
+        paper_mode = bool(getattr(self.settings, "paper_trading", True))
+
+        for trade in open_trades:
+            if not isinstance(trade, dict):
+                continue
+            symbol = str(trade.get("symbol") or "").strip().upper()
+            upstox_key = str(trade.get("upstox_key") or "").strip() or key_map.get(symbol, "")
+            if not upstox_key:
+                continue
+
+            try:
+                ltp = float(await self._upstox_feed.get_ltp(upstox_key))
+            except Exception as exc:
+                logger.debug("Skipping monitor tick for %s (LTP unavailable): %s", symbol, exc)
+                continue
+
+            side = str(trade.get("side") or "BUY").upper()
+            trade_type = str(trade.get("trade_type") or "INTRADAY").upper()
+            entry_price = float(trade.get("entry_price") or 0.0)
+            stop_loss = float(trade.get("stop_loss") or 0.0)
+            initial_sl = float(trade.get("initial_stop_loss") or stop_loss)
+            target_price = float(trade.get("target_price") or 0.0)
+            breakeven_locked = bool(trade.get("breakeven_locked", False))
+            is_paper = paper_mode and bool(trade.get("is_paper_trade", True))
+
+            if entry_price <= 0:
+                continue
+
+            # 1. Paper mode SL / Target simulation
+            if is_paper:
+                sl_hit = (
+                    (side == "BUY" and stop_loss > 0 and ltp <= stop_loss)
+                    or (side == "SELL" and stop_loss > 0 and ltp >= stop_loss)
+                )
+                target_hit = (
+                    (side == "BUY" and target_price > 0 and ltp >= target_price)
+                    or (side == "SELL" and target_price > 0 and ltp <= target_price)
+                )
+                if sl_hit or target_hit:
+                    reason = "SL_HIT" if sl_hit else "TARGET_HIT"
+                    result = await self._groww_exec.exit_position(trade, ltp, reason)
+                    await self._notify(
+                        f"Paper Exit ({reason}): {symbol} @ INR {ltp:.2f} | PnL: INR {result['pnl']:.2f}"
+                    )
+                    continue
+
+            profit_per_share = (
+                (ltp - entry_price) if side == "BUY" else (entry_price - ltp)
+            )
+            risk_per_share = abs(entry_price - initial_sl)
+            r_multiple = (
+                (profit_per_share / risk_per_share) if risk_per_share > 0 else 0.0
+            )
+            gain_pct = (profit_per_share / entry_price) * 100.0
+
+            # 2. Breakeven Lock (+1.5R Intraday or +5% Swing)
+            if not breakeven_locked and (
+                (trade_type == "INTRADAY" and r_multiple >= 1.5)
+                or (trade_type == "SWING" and gain_pct >= 5.0)
+            ):
+                locked = await self._groww_exec.lock_breakeven_stop(trade)
+                if locked:
+                    await self._notify(
+                        f"🔒 Breakeven Locked: {symbol} ({trade_type}) at LTP INR {ltp:.2f}"
+                    )
+
+            # 3. 90-min Intraday Time Stop (flat/underperforming < 0.5R after 90 min)
+            if trade_type == "INTRADAY":
+                executed_dt = _parse_dt_utc(trade.get("executed_at"))
+                if executed_dt is not None:
+                    elapsed_min = (now_utc() - executed_dt).total_seconds() / 60.0
+                    if elapsed_min >= 90.0 and r_multiple < 0.5:
+                        result = await self._groww_exec.exit_position(
+                            trade, ltp, "TIME_STOP_90M"
+                        )
+                        await self._notify(
+                            f"⏱️ 90m Time Stop Exit: {symbol} @ INR {ltp:.2f} | PnL: INR {result['pnl']:.2f}"
+                        )
+
+    async def _scheduled_mis_auto_square_off(self) -> None:
+        is_trading, _ = is_nse_trading_day(now_ist().date())
+        if not is_trading:
+            return
+        await self.mis_auto_square_off()
+
+    async def mis_auto_square_off(self) -> None:
+        """15:05 IST job: force-exit all open INTRADAY (MIS) positions."""
+        logger.info("Running 15:05 IST MIS auto square-off check...")
+        try:
+            sb = self._get_supabase()
+            res = await asyncio.to_thread(
+                lambda: sb.table("executed_trades")
+                .select("*")
+                .eq("status", "OPEN")
+                .execute()
+            )
+            open_trades = list(res.data or [])
+        except Exception as exc:
+            logger.exception("Failed fetching open trades for 15:05 square-off: %s", exc)
+            return
+
+        mis_trades = [
+            t
+            for t in open_trades
+            if isinstance(t, dict)
+            and (
+                str(t.get("trade_type") or "").upper() == "INTRADAY"
+                or str(t.get("product_type") or "").upper() == "MIS"
+            )
+        ]
+        if not mis_trades:
+            return
+
+        key_map = await self._load_watchlist_key_map()
+        for trade in mis_trades:
+            symbol = str(trade.get("symbol") or "").strip().upper()
+            upstox_key = str(trade.get("upstox_key") or "").strip() or key_map.get(symbol, "")
+            exit_price = float(trade.get("entry_price") or 0.0)
+            if upstox_key:
+                try:
+                    exit_price = float(await self._upstox_feed.get_ltp(upstox_key))
+                except Exception as exc:
+                    logger.warning(
+                        "LTP fallback to entry_price for 15:05 square-off of %s: %s",
+                        symbol,
+                        exc,
+                    )
+
+            try:
+                result = await self._groww_exec.exit_position(
+                    trade, exit_price, "EOD_1505_AUTO_SQUAREOFF"
+                )
+                await self._notify(
+                    f"🔔 15:05 MIS Auto Square-Off: {symbol} @ INR {exit_price:.2f} | PnL: INR {result['pnl']:.2f}"
+                )
+            except Exception as exc:
+                logger.exception("Failed 15:05 auto square-off for %s: %s", symbol, exc)
+
+    async def _scheduled_market_close(self) -> None:
+        is_trading, reason = is_nse_trading_day(now_ist().date())
+        if not is_trading:
+            logger.info("Market close skipped (%s).", reason)
+            return
+        await self.market_close()
+
     async def market_close(self) -> None:
-        """15:30 IST job: stop WS feed, expire pending proposals, summarize daily PnL."""
+        """15:30 IST job: stop WS, expire proposals, 10-day Swing time stops, snapshot equity, EOD summary."""
         logger.info("Closing market session (15:30 IST)...")
         await self._upstox_feed.stop()
         self._market_session_active = False
@@ -126,6 +434,7 @@ class MarketScheduler:
         expired_count = 0
         total_pnl = 0.0
         trade_count = 0
+        today_ist = now_ist().date()
 
         try:
             sb = self._get_supabase()
@@ -144,6 +453,79 @@ class MarketScheduler:
             expired_count = len(expire_res.data or [])
         except Exception as exc:
             logger.exception("Failed to expire pending trade proposals at EOD: %s", exc)
+
+        # Check 10-trading-day Swing time stops (< +3% gain)
+        try:
+            sb = self._get_supabase()
+            swing_res = await asyncio.to_thread(
+                lambda: sb.table("executed_trades")
+                .select("*")
+                .eq("status", "OPEN")
+                .eq("trade_type", "SWING")
+                .execute()
+            )
+            open_swings = list(swing_res.data or [])
+            if open_swings:
+                key_map = await self._load_watchlist_key_map()
+                for trade in open_swings:
+                    if not isinstance(trade, dict):
+                        continue
+                    executed_dt = _parse_dt_utc(trade.get("executed_at"))
+                    if executed_dt is None:
+                        continue
+                    entry_date_ist = executed_dt.astimezone(IST).date()
+                    if _count_trading_days_held(entry_date_ist, today_ist) < 10:
+                        continue
+
+                    symbol = str(trade.get("symbol") or "").strip().upper()
+                    upstox_key = str(trade.get("upstox_key") or "").strip() or key_map.get(
+                        symbol, ""
+                    )
+                    entry_price = float(trade.get("entry_price") or 0.0)
+                    if entry_price <= 0:
+                        continue
+                    ltp = entry_price
+                    if upstox_key:
+                        try:
+                            ltp = float(await self._upstox_feed.get_ltp(upstox_key))
+                        except Exception as exc:
+                            logger.warning(
+                                "LTP fallback for 10D swing time stop on %s: %s",
+                                symbol,
+                                exc,
+                            )
+
+                    side = str(trade.get("side") or "BUY").upper()
+                    gain_pct = (
+                        ((ltp - entry_price) / entry_price) * 100.0
+                        if side == "BUY"
+                        else ((entry_price - ltp) / entry_price) * 100.0
+                    )
+                    if gain_pct < 3.0:
+                        res = await self._groww_exec.exit_position(
+                            trade, ltp, "SWING_10D_TIME_STOP"
+                        )
+                        await self._notify(
+                            f"📅 10-Day Swing Time Stop: {symbol} ({gain_pct:.2f}%) @ INR {ltp:.2f} | PnL: INR {res['pnl']:.2f}"
+                        )
+        except Exception as exc:
+            logger.exception("Failed checking 10-day swing time stops at EOD: %s", exc)
+
+        # Snapshot equity to system_state
+        equity = 0.0
+        try:
+            equity = await self._groww_exec.get_account_equity()
+            state = await self._groww_exec.get_system_state()
+            new_peak = round(max(state.peak_equity, equity), 2)
+            await self._groww_exec.update_system_state(
+                {
+                    "last_close_equity": round(equity, 2),
+                    "peak_equity": new_peak,
+                    "last_trading_date": today_ist.isoformat(),
+                }
+            )
+        except Exception as exc:
+            logger.exception("Failed saving EOD equity snapshot to system_state: %s", exc)
 
         try:
             sb = self._get_supabase()
@@ -168,7 +550,8 @@ class MarketScheduler:
         mode = "PAPER" if getattr(self.settings, "paper_trading", True) else "LIVE"
         summary = (
             f"Market Close ({mode}): trades={trade_count}, "
-            f"daily_pnl=INR {total_pnl:.2f}, expired_proposals={expired_count}"
+            f"daily_pnl=INR {total_pnl:.2f}, equity=INR {equity:.2f}, "
+            f"expired_proposals={expired_count}"
         )
         logger.info(summary)
         await self._notify(summary)
@@ -207,7 +590,25 @@ class MarketScheduler:
                 replace_existing=True,
             )
             self._scheduler.add_job(
-                self.market_close,
+                self._scheduled_monitor_open_positions,
+                trigger="cron",
+                day_of_week="mon-fri",
+                hour="9-15",
+                minute="*",
+                id="monitor_open_positions",
+                replace_existing=True,
+            )
+            self._scheduler.add_job(
+                self._scheduled_mis_auto_square_off,
+                trigger="cron",
+                day_of_week="mon-fri",
+                hour=15,
+                minute=5,
+                id="mis_auto_square_off",
+                replace_existing=True,
+            )
+            self._scheduler.add_job(
+                self._scheduled_market_close,
                 trigger="cron",
                 day_of_week="mon-fri",
                 hour=15,
@@ -219,8 +620,9 @@ class MarketScheduler:
             logger.info("MarketScheduler started (Asia/Kolkata Mon-Fri jobs).")
 
         current_ist = now_ist()
+        is_trading, _ = is_nse_trading_day(current_ist.date())
         if (
-            current_ist.weekday() < 5
+            is_trading
             and time(9, 15) <= current_ist.time() < time(15, 30)
             and (self._recovery_task is None or self._recovery_task.done())
         ):

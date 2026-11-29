@@ -10,14 +10,19 @@ import {
   Radio,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   TrendingUp,
 } from "lucide-react";
 import { useBackendHealth } from "@/components/HealthProvider";
 import { PendingProposalCard } from "@/components/PendingProposalCard";
 import {
+  BreakevenBadge,
   ModeBadge,
   SideBadge,
+  StrategyBadge,
   TradeStatusBadge,
+  TradeTypeBadge,
+  TradingModeBadge,
 } from "@/components/StatusBadges";
 import {
   formatInr,
@@ -30,6 +35,7 @@ import { getSupabaseClient } from "@/lib/supabase";
 import type {
   ExecutedTradeRow,
   ProposalActionResponse,
+  SystemStateRow,
   TradeProposalRow,
 } from "@/lib/types";
 
@@ -49,6 +55,7 @@ export default function DashboardPage() {
 
   const [proposals, setProposals] = useState<TradeProposalRow[]>([]);
   const [trades, setTrades] = useState<ExecutedTradeRow[]>([]);
+  const [systemState, setSystemState] = useState<SystemStateRow | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
@@ -68,7 +75,7 @@ export default function DashboardPage() {
     try {
       const todayIso = getIstTodayStartIso();
 
-      const [proposalsRes, tradesRes] = await Promise.all([
+      const [proposalsRes, tradesRes, systemStateRes] = await Promise.all([
         supabase
           .from("trade_proposals")
           .select("*")
@@ -81,13 +88,20 @@ export default function DashboardPage() {
           .or(`status.eq.OPEN,executed_at.gte.${todayIso}`)
           .order("executed_at", { ascending: false })
           .limit(50),
+        supabase
+          .from("system_state")
+          .select("*")
+          .eq("id", "default")
+          .maybeSingle(),
       ]);
 
       if (proposalsRes.error) throw proposalsRes.error;
       if (tradesRes.error) throw tradesRes.error;
+      if (systemStateRes.error) throw systemStateRes.error;
 
       setProposals((proposalsRes.data ?? []) as TradeProposalRow[]);
       setTrades((tradesRes.data ?? []) as ExecutedTradeRow[]);
+      setSystemState((systemStateRes.data as SystemStateRow | null) ?? null);
     } catch (err) {
       setError(getErrorMessage(err, "Failed to load dashboard data"));
     } finally {
@@ -170,6 +184,25 @@ export default function DashboardPage() {
           );
         }
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "system_state",
+          filter: "id=eq.default",
+        },
+        (payload) => {
+          if (payload.eventType === "DELETE") {
+            setSystemState(null);
+            return;
+          }
+          const row = payload.new as SystemStateRow;
+          if (row?.id) {
+            setSystemState(row);
+          }
+        }
+      )
       .subscribe((status) => {
         setRealtimeStatus(status);
       });
@@ -203,6 +236,29 @@ export default function DashboardPage() {
       return sum;
     }, 0);
   }, [trades]);
+
+  const tradingMode = systemState?.trading_mode ?? health.trading_mode ?? "ACTIVE";
+  const pausedReason = systemState?.paused_reason ?? null;
+  const accountEquity =
+    systemState !== null ? Number(systemState.account_equity) : null;
+  const peakEquity =
+    systemState !== null
+      ? Number(systemState.peak_equity)
+      : health.peak_equity !== undefined
+      ? Number(health.peak_equity)
+      : null;
+  const drawdownPct =
+    accountEquity !== null && peakEquity !== null && peakEquity > 0
+      ? Math.max(0, ((peakEquity - accountEquity) / peakEquity) * 100)
+      : 0;
+  const consecutiveLosses =
+    systemState?.consecutive_losses ?? health.consecutive_losses ?? 0;
+  const guardrailDailyPnl =
+    systemState !== null
+      ? Number(systemState.daily_realized_pnl)
+      : health.daily_realized_pnl !== undefined
+      ? Number(health.daily_realized_pnl)
+      : todayRealizedPnl;
 
   function handleProposalActionSuccess(
     proposalId: string,
@@ -268,6 +324,108 @@ export default function DashboardPage() {
           </button>
         </div>
       )}
+
+      {/* Rulebook Guardrails Banner */}
+      <section
+        aria-label="Rulebook Guardrails"
+        className={`rounded-xl border p-4 transition ${
+          tradingMode === "PAUSED"
+            ? "border-rose-500/45 bg-rose-500/10"
+            : tradingMode === "LOCKED_DAILY"
+            ? "border-amber-500/45 bg-amber-500/10"
+            : "border-slate-800 bg-[#0f172a]"
+        }`}
+      >
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {tradingMode === "ACTIVE" ? (
+              <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
+            ) : (
+              <ShieldAlert
+                className={`h-5 w-5 shrink-0 ${
+                  tradingMode === "PAUSED" ? "text-rose-400" : "text-amber-400"
+                }`}
+              />
+            )}
+            <span className="text-sm font-bold text-white">
+              Rulebook Guardrails
+            </span>
+            <TradingModeBadge mode={tradingMode} />
+            {pausedReason && (
+              <span className="rounded-md bg-black/30 px-2.5 py-0.5 text-xs text-slate-200">
+                {pausedReason}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs tabular-nums sm:flex sm:flex-wrap sm:items-center sm:gap-5">
+            <div>
+              <span className="text-slate-400">Equity / Peak: </span>
+              <span className="font-semibold text-white">
+                {accountEquity !== null ? formatInr(accountEquity) : "—"}
+              </span>
+              <span className="text-slate-500">
+                {" "}
+                / {peakEquity !== null ? formatInr(peakEquity) : "—"}
+              </span>
+              <span
+                className={`ml-1.5 font-semibold ${
+                  drawdownPct >= 15
+                    ? "text-rose-400"
+                    : drawdownPct >= 10
+                    ? "text-amber-300"
+                    : "text-slate-400"
+                }`}
+              >
+                (-{drawdownPct.toFixed(1)}% DD)
+              </span>
+            </div>
+
+            <div>
+              <span className="text-slate-400">Consec. Losses: </span>
+              <span
+                className={`font-bold ${
+                  consecutiveLosses >= 2
+                    ? "text-rose-400"
+                    : consecutiveLosses === 1
+                    ? "text-amber-300"
+                    : "text-emerald-300"
+                }`}
+              >
+                {consecutiveLosses} / 2
+              </span>
+            </div>
+
+            <div>
+              <span className="text-slate-400">Daily PnL Cap: </span>
+              <span
+                className={`font-bold ${
+                  guardrailDailyPnl <= -100
+                    ? "text-rose-400"
+                    : guardrailDailyPnl < 0
+                    ? "text-amber-300"
+                    : guardrailDailyPnl > 0
+                    ? "text-emerald-400"
+                    : "text-slate-200"
+                }`}
+              >
+                {formatSignedInr(guardrailDailyPnl)}
+              </span>
+              <span className="text-slate-500"> / -₹100.00</span>
+            </div>
+
+            {systemState && (
+              <div className="text-slate-400">
+                Entries:{" "}
+                <span className="font-medium text-slate-200">
+                  Swing {systemState.daily_swing_entries}/1 · MIS{" "}
+                  {systemState.daily_intraday_entries}/2
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Top Summary Strip */}
       <section
@@ -458,10 +616,17 @@ export default function DashboardPage() {
                         className="transition hover:bg-[#162036]/60"
                       >
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-white">
-                            {trade.symbol}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-white">
+                              {trade.symbol}
+                            </span>
+                            <TradeTypeBadge
+                              tradeType={trade.trade_type}
+                              productType={trade.product_type}
+                            />
+                            <StrategyBadge strategy={trade.strategy_name} />
                           </div>
-                          <div className="font-mono text-[11px] text-slate-500">
+                          <div className="mt-0.5 font-mono text-[11px] text-slate-500">
                             {trade.groww_order_id || "—"}
                           </div>
                         </td>
@@ -493,7 +658,10 @@ export default function DashboardPage() {
                           <ModeBadge isPaper={trade.is_paper_trade} />
                         </td>
                         <td className="px-4 py-3">
-                          <TradeStatusBadge status={trade.status} />
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <TradeStatusBadge status={trade.status} />
+                            <BreakevenBadge locked={trade.breakeven_locked} />
+                          </div>
                         </td>
                         <td
                           className={`px-4 py-3 text-right font-bold tabular-nums ${
@@ -522,19 +690,25 @@ export default function DashboardPage() {
                 const pnlNum = Number(trade.pnl || 0);
                 return (
                   <div key={trade.id} className="space-y-2 p-4">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold text-white">
                           {trade.symbol}
                         </span>
                         <SideBadge side={trade.side} />
+                        <TradeTypeBadge
+                          tradeType={trade.trade_type}
+                          productType={trade.product_type}
+                        />
+                        <StrategyBadge strategy={trade.strategy_name} />
                         <span className="text-xs text-slate-400 tabular-nums">
                           x{trade.quantity}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <ModeBadge isPaper={trade.is_paper_trade} />
                         <TradeStatusBadge status={trade.status} />
+                        <BreakevenBadge locked={trade.breakeven_locked} />
                       </div>
                     </div>
 

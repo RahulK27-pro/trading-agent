@@ -32,16 +32,31 @@ class Settings(BaseSettings):
     supabase_service_key: str = ""
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
 
     telegram_bot_token: str = ""
     telegram_allowed_user_id: int = 0
 
-    max_capital_per_trade: float = 10000.0
-    max_daily_loss: float = 1500.0
-    max_open_positions: int = 3
+    # RULEBOOK.md ₹2,000 Capital & Risk Constraints
+    total_capital: float = 2000.0
+    max_cnc_capital: float = 1900.0
+    max_mis_capital: float = 3800.0
+    max_capital_per_trade: float = 3800.0
+    max_risk_per_trade: float = 60.0
+    max_daily_loss: float = 100.0
+    max_open_positions: int = 1
+    scaling_equity_threshold: float = 10000.0
     max_slippage_pct: float = 0.3
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: float = 3.0
+    min_stock_price: float = 100.0
+    max_stock_price: float = 1850.0
+    min_avg_daily_volume: int = 500_000
+    cnc_round_trip_fee: float = 39.70
+    mis_round_trip_fee: float = 13.20
+    max_fee_to_profit_ratio: float = 0.20
+    drawdown_pause_pct: float = 15.0
+    equity_variance_pause_pct: float = 2.0
+
     proposal_ttl_seconds: int = 60
     cooldown_minutes: int = 15
 

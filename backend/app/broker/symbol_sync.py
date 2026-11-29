@@ -25,12 +25,25 @@ GROWW_INSTRUMENTS_URL = (
 )
 
 
+_SUSPENDED_STATUSES = {"SUSPENDED", "INACTIVE", "DELISTED", "DISABLED"}
+_SURVEILLANCE_SERIES = {"BE", "BZ", "SM", "ST"}
+
+
 def _parse_upstox_instruments(raw_bytes: bytes) -> dict[str, str]:
     """Decompress (if gzipped) and index Upstox NSE EQ instruments by ISIN."""
+    isin_to_key, _ = _parse_upstox_instruments_with_meta(raw_bytes)
+    return isin_to_key
+
+
+def _parse_upstox_instruments_with_meta(
+    raw_bytes: bytes,
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Parse Upstox NSE EQ instruments and retain symbol/status metadata by ISIN."""
     payload = gzip.decompress(raw_bytes) if raw_bytes[:2] == b"\x1f\x8b" else raw_bytes
     records: list[dict[str, Any]] = json.loads(payload.decode("utf-8"))
 
     isin_to_key: dict[str, str] = {}
+    isin_meta: dict[str, dict[str, str]] = {}
     for item in records:
         if (
             item.get("segment") == "NSE_EQ"
@@ -40,12 +53,35 @@ def _parse_upstox_instruments(raw_bytes: bytes) -> dict[str, str]:
             instrument_key = str(item.get("instrument_key") or "").strip()
             if isin and instrument_key:
                 isin_to_key.setdefault(isin, instrument_key)
-    return isin_to_key
+                isin_meta.setdefault(
+                    isin,
+                    {
+                        "trading_symbol": str(
+                            item.get("trading_symbol") or item.get("short_name") or ""
+                        )
+                        .strip()
+                        .upper(),
+                        "status": str(item.get("status") or "").strip().upper(),
+                        "series": str(item.get("security_type") or item.get("series") or "")
+                        .strip()
+                        .upper(),
+                    },
+                )
+    return isin_to_key, isin_meta
 
 
 def _parse_groww_instruments(csv_text: str) -> dict[str, str]:
     """Parse Groww CSV master and index NSE CASH equity symbols by ISIN."""
+    isin_to_symbol, _ = _parse_groww_instruments_with_meta(csv_text)
+    return isin_to_symbol
+
+
+def _parse_groww_instruments_with_meta(
+    csv_text: str,
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Parse Groww CSV master and retain trading_symbol/status metadata by ISIN."""
     isin_to_symbol: dict[str, str] = {}
+    isin_meta: dict[str, dict[str, str]] = {}
     reader = csv.DictReader(io.StringIO(csv_text))
     for row in reader:
         exchange = str(row.get("exchange") or "").strip().upper()
@@ -64,7 +100,56 @@ def _parse_groww_instruments(csv_text: str) -> dict[str, str]:
             ).strip()
             if groww_symbol:
                 isin_to_symbol.setdefault(isin, groww_symbol)
-    return isin_to_symbol
+                isin_meta.setdefault(
+                    isin,
+                    {
+                        "trading_symbol": str(row.get("trading_symbol") or "")
+                        .strip()
+                        .upper(),
+                        "status": str(row.get("status") or "").strip().upper(),
+                        "series": str(row.get("series") or "").strip().upper(),
+                    },
+                )
+    return isin_to_symbol, isin_meta
+
+
+def _detect_corporate_action_hint(
+    row: dict[str, Any],
+    upstox_key: str | None,
+    groww_symbol: str | None,
+    upstox_meta: dict[str, str],
+    groww_meta: dict[str, str],
+) -> tuple[str | None, bool]:
+    """Return ``(freeze_reason, is_asm_gsm)`` if a corporate action or suspension is detected."""
+    expected_sym = str(row.get("symbol") or "").strip().upper()
+
+    for source, meta in (("Upstox", upstox_meta), ("Groww", groww_meta)):
+        status = meta.get("status", "")
+        if status in _SUSPENDED_STATUSES:
+            return f"{source} status {status} (possible suspension/delisting)", False
+
+        series = meta.get("series", "")
+        if series in _SURVEILLANCE_SERIES:
+            return f"{source} surveillance series {series} (ASM/GSM)", True
+
+        broker_sym = meta.get("trading_symbol", "")
+        if broker_sym.startswith("NSE-"):
+            broker_sym = broker_sym[4:]
+        if expected_sym and broker_sym and broker_sym != expected_sym:
+            return (
+                f"{source} symbol mismatch ({expected_sym} -> {broker_sym}; possible corporate action)",
+                False,
+            )
+
+    had_prior_mapping = bool(row.get("upstox_key") or row.get("groww_symbol"))
+    if had_prior_mapping and (not upstox_key or not groww_symbol):
+        missing = "Upstox" if not upstox_key else "Groww"
+        return (
+            f"ISIN missing from active {missing} EQ master (possible corporate action/suspension)",
+            False,
+        )
+
+    return None, False
 
 
 async def sync_watchlist_symbols(
@@ -94,8 +179,10 @@ async def sync_watchlist_symbols(
         if owns_client:
             await client.aclose()
 
-    upstox_map = _parse_upstox_instruments(upstox_resp.content)
-    groww_map = _parse_groww_instruments(groww_resp.text)
+    upstox_map, upstox_meta_map = _parse_upstox_instruments_with_meta(
+        upstox_resp.content
+    )
+    groww_map, groww_meta_map = _parse_groww_instruments_with_meta(groww_resp.text)
     logger.info(
         "Loaded instrument masters: upstox_eq=%d, groww_eq=%d",
         len(upstox_map),
@@ -104,7 +191,7 @@ async def sync_watchlist_symbols(
 
     watchlist_resp = await asyncio.to_thread(
         lambda: sb.table("watchlist")
-        .select("id, symbol, isin, upstox_key, groww_symbol")
+        .select("id, symbol, isin, upstox_key, groww_symbol, is_frozen")
         .eq("is_active", True)
         .execute()
     )
@@ -127,11 +214,31 @@ async def sync_watchlist_symbols(
         if groww_symbol:
             matched_groww += 1
 
-        updates: dict[str, str] = {}
+        updates: dict[str, Any] = {}
         if upstox_key and upstox_key != row.get("upstox_key"):
             updates["upstox_key"] = upstox_key
         if groww_symbol and groww_symbol != row.get("groww_symbol"):
             updates["groww_symbol"] = groww_symbol
+
+        freeze_reason, is_asm_gsm = _detect_corporate_action_hint(
+            row=row,
+            upstox_key=upstox_key,
+            groww_symbol=groww_symbol,
+            upstox_meta=upstox_meta_map.get(isin, {}),
+            groww_meta=groww_meta_map.get(isin, {}),
+        )
+        if freeze_reason:
+            logger.warning(
+                "Corporate action / surveillance hint for %s (%s): %s",
+                row.get("symbol"),
+                isin,
+                freeze_reason,
+            )
+            if not row.get("is_frozen"):
+                updates["is_frozen"] = True
+                updates["freeze_reason"] = freeze_reason
+            if is_asm_gsm:
+                updates["is_asm_gsm"] = True
 
         if updates:
             row_id = row["id"]

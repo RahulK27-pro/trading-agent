@@ -9,7 +9,7 @@ import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - optional in environments without SDK
     upstox_client = None  # type: ignore[assignment]
 
 from app.db import IST, now_ist
-from app.models import Candle
+from app.models import Candle, DailyStockStats
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +123,76 @@ def _parse_raw_candles(raw_candles: list[list[Any]]) -> list[Candle]:
     return parsed
 
 
+def _compute_sma(values: list[float], period: int) -> float:
+    """Compute simple moving average over the trailing ``period`` samples."""
+    if not values:
+        return 0.0
+    window = values[-period:]
+    return sum(window) / len(window)
+
+
+def _compute_ema(values: list[float], period: int) -> float:
+    """Compute exponential moving average using standard smoothing factor 2/(N+1)."""
+    if not values or period <= 0:
+        return 0.0
+    alpha = 2.0 / (period + 1)
+    if len(values) >= period:
+        ema = sum(values[:period]) / period
+        tail = values[period:]
+    else:
+        ema = values[0]
+        tail = values[1:]
+    for price in tail:
+        ema = price * alpha + ema * (1.0 - alpha)
+    return ema
+
+
+def _compute_atr(candles: list[Candle], period: int = 14) -> float:
+    """Compute Wilder's Average True Range over daily OHLC candles."""
+    if not candles:
+        return 0.0
+    true_ranges: list[float] = []
+    for idx, bar in enumerate(candles):
+        if idx == 0:
+            tr = bar.high - bar.low
+        else:
+            prev_close = candles[idx - 1].close
+            tr = max(
+                bar.high - bar.low,
+                abs(bar.high - prev_close),
+                abs(bar.low - prev_close),
+            )
+        true_ranges.append(max(0.0, float(tr)))
+
+    if len(true_ranges) < period:
+        return sum(true_ranges) / len(true_ranges)
+
+    atr = sum(true_ranges[:period]) / period
+    for tr in true_ranges[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return atr
+
+
+def _compute_rsi(closes: list[float], period: int = 2) -> float:
+    """Compute Wilder's RSI(period) from a series of closing prices."""
+    if len(closes) <= period:
+        return 50.0
+    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    avg_gain = sum(max(d, 0.0) for d in deltas[:period]) / period
+    avg_loss = sum(max(-d, 0.0) for d in deltas[:period]) / period
+
+    for d in deltas[period:]:
+        gain = max(d, 0.0)
+        loss = max(-d, 0.0)
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+
+    if avg_loss == 0.0:
+        return 100.0 if avg_gain > 0.0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 class UpstoxFeedManager:
     """Manages Upstox WebSocket v3 streaming, OHLCV aggregation, and REST queries."""
 
@@ -136,6 +206,13 @@ class UpstoxFeedManager:
         self._last_volume_total: dict[str, int] = {}
         self._latest_ltp: dict[str, float] = {}
         self._latest_ltp_ts: dict[str, datetime] = {}
+        self._daily_stats: dict[str, DailyStockStats] = {}
+        self._daily_candles: dict[str, list[Candle]] = {}
+        self._nifty_ema_50: float | None = None
+        self._session_open_price: dict[str, float] = {}
+        self._session_volume: dict[str, int] = {}
+        self._session_date: dict[str, date] = {}
+        self._opening_range: dict[str, tuple[float, float]] = {}
         self._callbacks: list[CandleCallback] = []
         self._connected: bool = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -353,6 +430,48 @@ class UpstoxFeedManager:
                     exc,
                 )
 
+    def _roll_session_if_new_day(self, upstox_key: str, session_date: date) -> None:
+        """Reset intraday session trackers when a key transitions to a new IST date."""
+        prev_date = self._session_date.get(upstox_key)
+        if prev_date is not None and prev_date != session_date:
+            self._session_open_price.pop(upstox_key, None)
+            self._session_volume.pop(upstox_key, None)
+            self._opening_range.pop(upstox_key, None)
+            self._last_volume_total.pop(upstox_key, None)
+        self._session_date[upstox_key] = session_date
+
+    def _update_session_metrics(
+        self,
+        upstox_key: str,
+        ts_ist: datetime,
+        open_price: float,
+        high_price: float,
+        low_price: float,
+        close_price: float,
+        volume_delta: int,
+    ) -> None:
+        """Track session open, cumulative volume, ORH/ORL (09:15-09:30), and stats LTP."""
+        self._session_open_price.setdefault(upstox_key, open_price)
+        if volume_delta > 0:
+            self._session_volume[upstox_key] = (
+                self._session_volume.get(upstox_key, 0) + volume_delta
+            )
+
+        tick_t = ts_ist.time()
+        if time(9, 15) <= tick_t < time(9, 30):
+            existing = self._opening_range.get(upstox_key)
+            if existing is None:
+                self._opening_range[upstox_key] = (high_price, low_price)
+            else:
+                self._opening_range[upstox_key] = (
+                    max(existing[0], high_price),
+                    min(existing[1], low_price),
+                )
+
+        stats = self._daily_stats.get(upstox_key)
+        if stats is not None:
+            stats.ltp = close_price
+
     async def process_tick(
         self,
         upstox_key: str,
@@ -363,6 +482,7 @@ class UpstoxFeedManager:
         """Aggregate a live tick into 1m and 5m OHLCV candles and emit closed 1m bars."""
         ts_ist = _to_ist(tick_ts)
         price = float(ltp)
+        self._roll_session_if_new_day(upstox_key, ts_ist.date())
         self._latest_ltp[upstox_key] = price
         self._latest_ltp_ts[upstox_key] = ts_ist
 
@@ -375,6 +495,10 @@ class UpstoxFeedManager:
         else:
             vol_delta = raw_vol
         self._last_volume_total[upstox_key] = raw_vol
+
+        self._update_session_metrics(
+            upstox_key, ts_ist, price, price, price, price, vol_delta
+        )
 
         bucket_1m = ts_ist.replace(second=0, microsecond=0)
         bucket_5m = ts_ist.replace(
@@ -411,6 +535,7 @@ class UpstoxFeedManager:
         """Inject a closed 1m candle directly (for mock/E2E testing) and fire callbacks."""
         ts_ist = _to_ist(candle.timestamp)
         normalized = candle.model_copy(update={"timestamp": ts_ist})
+        self._roll_session_if_new_day(upstox_key, ts_ist.date())
 
         buf_1m = self._candles_1m.setdefault(
             upstox_key, deque(maxlen=self._max_candles)
@@ -434,6 +559,15 @@ class UpstoxFeedManager:
 
         self._latest_ltp[upstox_key] = float(normalized.close)
         self._latest_ltp_ts[upstox_key] = now_ist()
+        self._update_session_metrics(
+            upstox_key,
+            ts_ist,
+            float(normalized.open),
+            float(normalized.high),
+            float(normalized.low),
+            float(normalized.close),
+            max(0, int(normalized.volume)),
+        )
 
         await self._dispatch_callbacks(upstox_key, normalized)
 
@@ -576,3 +710,214 @@ class UpstoxFeedManager:
         self._latest_ltp[upstox_key] = ltp
         self._latest_ltp_ts[upstox_key] = now_ist()
         return ltp
+
+    def seed_daily_stats(self, upstox_key: str, stats: DailyStockStats) -> None:
+        """Seed pre-computed daily indicators for a symbol (useful for tests/warmups)."""
+        self._daily_stats[upstox_key] = stats
+
+    def get_daily_stats(self, upstox_key: str) -> DailyStockStats | None:
+        """Return cached daily indicators for ``upstox_key``, if available."""
+        return self._daily_stats.get(upstox_key)
+
+    @staticmethod
+    def _build_daily_stats(
+        symbol: str,
+        upstox_key: str,
+        candles: list[Candle],
+        live_ltp: float | None = None,
+    ) -> DailyStockStats:
+        """Compute DailyStockStats from ascending daily OHLCV candles."""
+        closes = [float(c.close) for c in candles]
+        prev_close = closes[-1]
+        ltp = live_ltp if (live_ltp is not None and live_ltp > 0) else prev_close
+
+        recent_20 = candles[-20:]
+        adr_pct_samples = [
+            ((float(c.high) - float(c.low)) / float(c.close)) * 100.0
+            for c in recent_20
+            if c.close > 0
+        ]
+        adr_pct = (
+            sum(adr_pct_samples) / len(adr_pct_samples) if adr_pct_samples else 0.0
+        )
+        adr_points = (
+            sum(float(c.high) - float(c.low) for c in recent_20) / len(recent_20)
+            if recent_20
+            else 0.0
+        )
+        atr_14 = _compute_atr(candles, period=14)
+        avg_vol_20 = (
+            int(round(sum(int(c.volume) for c in recent_20) / len(recent_20)))
+            if recent_20
+            else 0
+        )
+
+        sma_5 = _compute_sma(closes, 5)
+        sma_10 = _compute_sma(closes, 10)
+        sma_20 = _compute_sma(closes, 20)
+        ema_20 = _compute_ema(closes, 20)
+        sma_50 = _compute_sma(closes, 50)
+        sma_150 = _compute_sma(closes, 150)
+        sma_200 = _compute_sma(closes, 200)
+        high_52w = max((float(c.high) for c in candles[-252:]), default=0.0)
+        rsi_2 = _compute_rsi(closes, period=2)
+
+        return DailyStockStats(
+            symbol=symbol,
+            upstox_key=upstox_key,
+            ltp=round(ltp, 2),
+            prev_close=round(prev_close, 2),
+            adr_pct=round(adr_pct, 4),
+            adr_points=round(adr_points, 4),
+            atr_14=round(atr_14, 4),
+            avg_daily_volume_20=avg_vol_20,
+            sma_5=round(sma_5, 4),
+            sma_10=round(sma_10, 4),
+            sma_20=round(sma_20, 4),
+            ema_20=round(ema_20, 4),
+            sma_50=round(sma_50, 4),
+            sma_150=round(sma_150, 4),
+            sma_200=round(sma_200, 4),
+            high_52w=round(high_52w, 2),
+            rsi_2=round(rsi_2, 2),
+            above_50_dma=bool(sma_50 > 0 and ltp > sma_50),
+            above_200_dma=bool(sma_200 > 0 and ltp > sma_200),
+            computed_at=now_ist(),
+        )
+
+    async def refresh_daily_stats(
+        self, symbols_by_key: dict[str, str]
+    ) -> dict[str, DailyStockStats]:
+        """Fetch 250 daily candles per watchlist key + Nifty 50 and cache daily indicators."""
+        targets: dict[str, str] = {
+            k.strip(): str(sym or k).strip()
+            for k, sym in symbols_by_key.items()
+            if k and k.strip()
+        }
+        targets.setdefault(NIFTY_50_KEY, "NIFTY50")
+
+        semaphore = asyncio.Semaphore(5)
+        refreshed: dict[str, DailyStockStats] = {}
+
+        async def _load_one(key: str, symbol: str) -> None:
+            async with semaphore:
+                try:
+                    candles = await self.fetch_historical_candles(
+                        key, interval="day", count=250
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed fetching daily candles for %s (%s): %s",
+                        symbol,
+                        key,
+                        exc,
+                    )
+                    return
+
+                if not candles:
+                    logger.debug("No daily candles returned for %s (%s).", symbol, key)
+                    return
+
+                ordered = sorted(candles, key=lambda c: c.timestamp)
+                self._daily_candles[key] = ordered
+                stats = self._build_daily_stats(
+                    symbol=symbol,
+                    upstox_key=key,
+                    candles=ordered,
+                    live_ltp=self._latest_ltp.get(key),
+                )
+                self._daily_stats[key] = stats
+                refreshed[key] = stats
+
+                if key == NIFTY_50_KEY:
+                    self._nifty_ema_50 = _compute_ema(
+                        [float(c.close) for c in ordered], 50
+                    )
+
+        await asyncio.gather(
+            *(_load_one(key, symbol) for key, symbol in targets.items())
+        )
+        return refreshed
+
+    def get_nifty_regime(self) -> tuple[bool, bool]:
+        """Return ``(nifty_above_20_ema, nifty_above_50_ema)``; fail-safe ``(False, False)``."""
+        nifty_candles = self._daily_candles.get(NIFTY_50_KEY)
+        stats = self._daily_stats.get(NIFTY_50_KEY)
+
+        if nifty_candles:
+            closes = [float(c.close) for c in nifty_candles]
+            ema_20 = _compute_ema(closes, 20)
+            ema_50 = _compute_ema(closes, 50)
+            fallback_close = closes[-1]
+        elif stats is not None:
+            ema_20 = float(stats.ema_20)
+            ema_50 = (
+                float(self._nifty_ema_50)
+                if self._nifty_ema_50 is not None
+                else float(stats.sma_50)
+            )
+            fallback_close = float(stats.prev_close)
+        else:
+            return False, False
+
+        live_price = self._latest_ltp.get(NIFTY_50_KEY)
+        if live_price is not None and live_price > 0:
+            nifty_price = float(live_price)
+        elif stats is not None and stats.ltp > 0:
+            nifty_price = float(stats.ltp)
+        else:
+            nifty_price = fallback_close
+
+        if nifty_price <= 0:
+            return False, False
+
+        above_20 = bool(ema_20 > 0 and nifty_price > ema_20)
+        above_50 = bool(ema_50 > 0 and nifty_price > ema_50)
+        return above_20, above_50
+
+    def get_opening_range(self, upstox_key: str) -> tuple[float, float] | None:
+        """Return ``(ORH, ORL)`` accumulated during 09:15-09:30 IST, if available."""
+        return self._opening_range.get(upstox_key)
+
+    def get_intraday_rvol(
+        self, upstox_key: str, candle_ts: datetime | None = None
+    ) -> float:
+        """Return time-normalized intraday RVOL vs 20-day ADV, or 1m 20-bar fallback."""
+        ts_ist = (
+            _to_ist(candle_ts)
+            if candle_ts is not None
+            else (self._latest_ltp_ts.get(upstox_key) or now_ist())
+        )
+        session_start = ts_ist.replace(hour=9, minute=15, second=0, microsecond=0)
+        elapsed_minutes = max(0.0, (ts_ist - session_start).total_seconds() / 60.0)
+        time_fraction = max(0.05, min(1.0, elapsed_minutes / 375.0))
+
+        stats = self._daily_stats.get(upstox_key)
+        session_vol = self._session_volume.get(upstox_key, 0)
+        if stats is not None and stats.avg_daily_volume_20 > 0 and session_vol > 0:
+            expected_vol = stats.avg_daily_volume_20 * time_fraction
+            if expected_vol > 0:
+                return round(session_vol / expected_vol, 4)
+
+        buf = self._candles_1m.get(upstox_key)
+        if not buf:
+            return 0.0
+        recent = list(buf)[-20:]
+        latest_vol = float(recent[-1].volume)
+        ma_20 = sum(float(c.volume) for c in recent) / len(recent)
+        if ma_20 <= 0:
+            return 0.0
+        return round(latest_vol / ma_20, 4)
+
+    def get_gap_pct(self, upstox_key: str) -> float:
+        """Return opening gap percentage ``(session_open - prev_close) / prev_close * 100``."""
+        stats = self._daily_stats.get(upstox_key)
+        session_open = self._session_open_price.get(upstox_key)
+        if (
+            stats is None
+            or stats.prev_close <= 0
+            or session_open is None
+            or session_open <= 0
+        ):
+            return 0.0
+        return round(((session_open - stats.prev_close) / stats.prev_close) * 100.0, 4)
