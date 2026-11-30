@@ -139,7 +139,15 @@ class MultiAgentPipeline:
             or "gemini-3.5-flash"
         )
         candidate_models = list(
-            dict.fromkeys([primary_model, "gemini-3.5-flash", "gemini-flash-latest"])
+            dict.fromkeys(
+                [
+                    primary_model,
+                    "gemini-3.5-flash",
+                    "gemini-3.5-flash-lite",
+                    "gemini-3-flash-preview",
+                    "gemini-flash-latest",
+                ]
+            )
         )
         if genai_types is not None:
             config: Any = genai_types.GenerateContentConfig(
@@ -156,16 +164,19 @@ class MultiAgentPipeline:
         last_exc: Exception | None = None
         for idx, model in enumerate(candidate_models):
             try:
-                response = await client.aio.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=config,
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model,
+                        contents=prompt,
+                        config=config,
+                    ),
+                    timeout=25.0,
                 )
                 return _parse_structured_response(response, schema_cls)
             except Exception as exc:
                 last_exc = exc
                 err_str = str(exc)
-                is_retryable = any(
+                is_retryable = isinstance(exc, TimeoutError) or any(
                     code in err_str
                     for code in ("404", "503", "NOT_FOUND", "UNAVAILABLE")
                 )
@@ -320,11 +331,21 @@ class MultiAgentPipeline:
             nifty_5m = self.upstox_feed.get_candles(NIFTY_50_KEY, "1m", 20)
 
         is_swing = trigger.trade_type == "SWING"
-        target_expectation = (
-            "+8% to +15%+ (Min R:R 1:2.5 for CNC Swing)"
-            if is_swing
-            else "+1.5% to +2.5% (Min R:R 1:2.0 for MIS Intraday)"
-        )
+        cnc_fee = float(getattr(self.settings, "cnc_round_trip_fee", 39.70))
+        mis_fee = float(getattr(self.settings, "mis_round_trip_fee", 13.20))
+        max_fee_ratio = float(getattr(self.settings, "max_fee_to_profit_ratio", 0.20))
+        if is_swing:
+            min_gross = cnc_fee / max_fee_ratio
+            target_expectation = (
+                f"+11.5% to +15%+ (Min Net R:R 1:2.5 for CNC Swing; target gross profit MUST exceed "
+                f"INR {min_gross:.2f} so INR {cnc_fee:.2f} CNC fee stays < 20%)"
+            )
+        else:
+            min_gross = mis_fee / max_fee_ratio
+            target_expectation = (
+                f"+2.0% to +2.5%+ (Min Net R:R 1:2.0 for MIS Intraday; target gross profit MUST exceed "
+                f"INR {min_gross:.2f} so INR {mis_fee:.2f} MIS fee stays < 20%)"
+            )
         max_stop_ref = (
             f"<= 1.5 * ATR(14) ({1.5 * trigger.atr_14:.2f} pts)"
             if trigger.is_episodic_pivot and trigger.atr_14 > 0
