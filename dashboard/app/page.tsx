@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useBackendHealth } from "@/components/HealthProvider";
 import { PendingProposalCard } from "@/components/PendingProposalCard";
+import { ScannerRadarSection } from "@/components/ScannerRadarSection";
 import {
   BreakevenBadge,
   ModeBadge,
@@ -35,6 +36,7 @@ import { getSupabaseClient } from "@/lib/supabase";
 import type {
   ExecutedTradeRow,
   ProposalActionResponse,
+  RadarResponse,
   SystemStateRow,
   TradeProposalRow,
 } from "@/lib/types";
@@ -61,8 +63,27 @@ export default function DashboardPage() {
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [realtimeStatus, setRealtimeStatus] = useState<string>("CONNECTING");
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [radar, setRadar] = useState<RadarResponse | null>(null);
+  const [radarLoading, setRadarLoading] = useState<boolean>(true);
 
   const supabase = useMemo(() => getSupabaseClient(), []);
+
+  const loadRadar = useCallback(async () => {
+    setRadarLoading(true);
+    try {
+      const res = await fetch("/api/radar", { cache: "no-store" });
+      if (!res.ok) {
+        setRadar({ ok: false, offline: true, error: `HTTP ${res.status}` });
+        return;
+      }
+      const data = (await res.json()) as RadarResponse;
+      setRadar(data);
+    } catch {
+      setRadar({ ok: false, offline: true, error: "Radar unreachable" });
+    } finally {
+      setRadarLoading(false);
+    }
+  }, []);
 
   const loadInitialData = useCallback(async () => {
     if (!supabase) {
@@ -116,6 +137,15 @@ export default function DashboardPage() {
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // Poll zero-API-cost in-memory scanner radar every 20s
+  useEffect(() => {
+    void loadRadar();
+    const timer = setInterval(() => {
+      void loadRadar();
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [loadRadar]);
 
   // Initial fetch + Supabase Realtime subscriptions
   useEffect(() => {
@@ -519,6 +549,11 @@ export default function DashboardPage() {
             >
               {realtimeStatus}
             </span>
+            {radar?.ok && radar.window_label && (
+              <span className="block truncate text-slate-400" title={radar.window_label}>
+                {radar.window_label}
+              </span>
+            )}
           </p>
         </div>
       </section>
@@ -574,6 +609,13 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
+
+      {/* Developing Setups & Market Window Radar */}
+      <ScannerRadarSection
+        radar={radar}
+        loading={radarLoading}
+        onRefresh={() => void loadRadar()}
+      />
 
       {/* Today's Open & Recent Executed Trades */}
       <section aria-label="Executed Trades" className="space-y-3">

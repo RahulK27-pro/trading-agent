@@ -20,12 +20,13 @@ from supabase import Client
 from app.broker import GrowwExecutor, UpstoxFeedManager, seed_nifty200_watchlist
 from app.config import Settings, get_settings
 from app.db import get_supabase, now_ist, now_utc, set_supabase_client
-from app.engine import MultiAgentPipeline, QuantScanner
+from app.engine import MultiAgentPipeline, QuantScanner, build_radar_snapshot
 from app.models import (
     Candle,
     HealthResponse,
     ProposalActionRequest,
     ProposalActionResponse,
+    RadarResponse,
     SystemStateRecord,
     TradeProposalRecord,
     TradingModeStr,
@@ -533,6 +534,20 @@ def create_app(
             consecutive_losses=consecutive_losses,
             peak_equity=peak_equity,
             timestamp_ist=now_ist().isoformat(),
+        )
+
+    @fastapi_app.get(
+        "/api/radar",
+        response_model=RadarResponse,
+    )
+    async def get_scanner_radar(request: Request) -> RadarResponse:
+        state = request.app.state
+        return build_radar_snapshot(
+            settings=state.settings,
+            scheduler=getattr(state, "scheduler", None),
+            upstox_feed=getattr(state, "upstox_feed", None),
+            scanner=getattr(state, "scanner", None),
+            pipeline=getattr(state, "pipeline", None),
         )
 
     @fastapi_app.post(

@@ -259,3 +259,51 @@ class HealthResponse(BaseModel):
     consecutive_losses: int = 0
     peak_equity: float = 2000.0
     timestamp_ist: str
+
+
+class RadarCandidate(BaseModel):
+    """In-memory developing setup candidate for the Scanner Radar UI."""
+
+    symbol: str
+    upstox_key: str
+    ltp: float
+    likely_trade_type: TradeTypeStr
+    likely_setup: str
+    readiness_score: float = Field(ge=0.0, le=100.0)
+    rvol: float = 0.0
+    adr_pct: float = 0.0
+    gap_pct: float = 0.0
+    vwap: float | None = None
+    vwap_dist_pct: float | None = None
+    bars_1m: int = 0
+    min_bars_required: int = 21
+    blocker: str
+
+
+class Gate3RejectionRecord(BaseModel):
+    """Recent Gate 2 trigger that was rejected during Gate 3 / operational checks."""
+
+    symbol: str
+    trade_type: TradeTypeStr
+    strategy_name: str
+    stage: str
+    reason: str
+    rejected_at: datetime
+
+
+class RadarResponse(BaseModel):
+    """Response returned by GET /api/radar using cached in-memory state only."""
+
+    market_open_day: bool
+    holiday_reason: str | None = None
+    window_code: str
+    window_label: str
+    next_window_label: str | None = None
+    nifty_above_20_ema: bool = False
+    nifty_above_50_ema: bool = False
+    screened_count: int = 0
+    warmed_up_count: int = 0
+    screened_symbols: list[str] = Field(default_factory=list)
+    candidates: list[RadarCandidate] = Field(default_factory=list)
+    recent_rejections: list[Gate3RejectionRecord] = Field(default_factory=list)
+    timestamp_ist: str

@@ -1771,3 +1771,158 @@ def test_api_sync_nifty200_and_screener_refresh(
         assert "screened_keys_count" in health_body
         assert health_body["screened_keys_count"] == 2
 
+
+def test_api_radar_developing_setups_and_window(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """GET /api/radar returns window status, screened symbols, and ranked developing candidates from RAM."""
+    settings = _make_settings(paper_trading=True)
+    sb = MockSupabaseClient()
+    app = create_app(settings=settings, supabase_client=sb)
+
+    midday_tuesday = datetime(2026, 12, 1, 13, 30, 0, tzinfo=IST)
+    monkeypatch.setattr("app.engine.radar.now_ist", lambda: midday_tuesday)
+
+    with TestClient(app) as client:
+        app.state.scheduler._screened_symbol_map = {
+            "NSE_EQ|INE040A01034": "HDFCBANK",
+            "NSE_EQ|INE002A01018": "RELIANCE",
+        }
+        feed = app.state.upstox_feed
+        feed.seed_daily_stats(
+            "NSE_EQ|INE040A01034",
+            DailyStockStats(
+                symbol="HDFCBANK",
+                upstox_key="NSE_EQ|INE040A01034",
+                ltp=880.0,
+                prev_close=872.0,
+                adr_pct=2.5,
+                adr_points=22.0,
+                atr_14=20.0,
+                avg_daily_volume_20=5_000_000,
+                ema_20=870.0,
+                sma_50=860.0,
+                sma_200=840.0,
+                above_50_dma=True,
+                above_200_dma=True,
+            ),
+        )
+        feed.seed_daily_stats(
+            "NSE_EQ|INE002A01018",
+            DailyStockStats(
+                symbol="RELIANCE",
+                upstox_key="NSE_EQ|INE002A01018",
+                ltp=1300.0,
+                prev_close=1295.0,
+                adr_pct=2.2,
+                adr_points=28.0,
+                atr_14=26.0,
+                avg_daily_volume_20=4_000_000,
+                ema_20=1290.0,
+                sma_50=1270.0,
+                sma_200=1230.0,
+                above_50_dma=True,
+                above_200_dma=True,
+            ),
+        )
+
+        # Feed 24 bars for HDFCBANK (warmed up) and 0 bars for RELIANCE (warming up)
+        from collections import deque
+
+        bars = deque(
+            [
+                Candle(
+                    timestamp=midday_tuesday - timedelta(minutes=24 - idx),
+                    open=878.0,
+                    high=881.0,
+                    low=877.0,
+                    close=880.0,
+                    volume=40_000,
+                )
+                for idx in range(24)
+            ],
+            maxlen=300,
+        )
+        feed._candles_1m["NSE_EQ|INE040A01034"] = bars
+        feed._latest_ltp["NSE_EQ|INE040A01034"] = 880.0
+        feed._session_volume["NSE_EQ|INE040A01034"] = 6_000_000
+        feed._latest_ltp["NSE_EQ|INE002A01018"] = 1300.0
+
+        resp = client.get("/api/radar")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["market_open_day"] is True
+        assert data["window_code"] == "MIDDAY_PAUSE"
+        assert data["screened_count"] == 2
+        assert data["warmed_up_count"] == 1
+        assert data["screened_symbols"] == ["HDFCBANK", "RELIANCE"]
+        assert len(data["candidates"]) == 2
+        assert data["candidates"][0]["symbol"] == "HDFCBANK"
+        assert data["candidates"][0]["bars_1m"] == 24
+        assert "14:00 IST" in data["candidates"][0]["blocker"]
+        assert data["candidates"][1]["symbol"] == "RELIANCE"
+        assert data["candidates"][1]["blocker"] == "Warming up (0/21 bars)"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_records_recent_gate3_rejections_in_radar(
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """Gate-3 and safety rejections are retained in memory and surfaced in /api/radar."""
+    from app.engine.radar import build_radar_snapshot
+    from app.models import ScannerTrigger
+
+    settings = _make_settings(paper_trading=True)
+    sb = MockSupabaseClient()
+    app = create_app(settings=settings, supabase_client=sb)
+
+    with TestClient(app) as client:
+        await app.state.groww_exec.update_system_state(
+            {"trading_mode": "PAUSED", "paused_reason": "Manual pause check"}
+        )
+        trigger = ScannerTrigger(
+            symbol="TCS",
+            isin="INE467B01029",
+            upstox_key="NSE_EQ|INE467B01029",
+            groww_symbol="NSE-TCS",
+            side_bias="BUY",
+            trade_type="INTRADAY",
+            strategy_name="Institutional VWAP Pullback",
+            trigger_price=1500.0,
+            vwap=1498.0,
+            ema_9=1499.0,
+            ema_21=1495.0,
+            rsi_14=62.0,
+            volume=50_000,
+            volume_ma_20=20_000.0,
+            volume_ratio=2.5,
+            rvol=2.3,
+            gap_pct=0.5,
+            adr_pct=2.1,
+            adr_points=31.0,
+            atr_14=29.0,
+            triggered_at=now_ist(),
+            reasons=["Test trigger"],
+        )
+        proposal = await app.state.pipeline.evaluate_trigger(trigger)
+        assert proposal is None
+
+        radar = build_radar_snapshot(
+            settings=settings,
+            scheduler=app.state.scheduler,
+            upstox_feed=app.state.upstox_feed,
+            scanner=app.state.scanner,
+            pipeline=app.state.pipeline,
+        )
+        assert len(radar.recent_rejections) == 1
+        assert radar.recent_rejections[0].symbol == "TCS"
+        assert radar.recent_rejections[0].stage == "Operational Safety"
+        assert "PAUSED" in radar.recent_rejections[0].reason
+
+        resp = client.get("/api/radar")
+        assert resp.status_code == 200
+        assert resp.json()["recent_rejections"][0]["symbol"] == "TCS"
+
+

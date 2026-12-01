@@ -217,3 +217,48 @@ export interface ProposalActionResponse {
   slippage_pct?: number | null;
   detail?: string;
 }
+
+export interface RadarCandidate {
+  symbol: string;
+  upstox_key: string;
+  ltp: number;
+  likely_trade_type: TradeType;
+  likely_setup: string;
+  readiness_score: number;
+  rvol: number;
+  adr_pct: number;
+  gap_pct: number;
+  vwap: number | null;
+  vwap_dist_pct: number | null;
+  bars_1m: number;
+  min_bars_required: number;
+  blocker: string;
+}
+
+export interface Gate3RejectionRecord {
+  symbol: string;
+  trade_type: TradeType;
+  strategy_name: string;
+  stage: string;
+  reason: string;
+  rejected_at: string;
+}
+
+export interface RadarResponse {
+  ok?: boolean;
+  offline?: boolean;
+  error?: string;
+  market_open_day?: boolean;
+  holiday_reason?: string | null;
+  window_code?: string;
+  window_label?: string;
+  next_window_label?: string | null;
+  nifty_above_20_ema?: boolean;
+  nifty_above_50_ema?: boolean;
+  screened_count?: number;
+  warmed_up_count?: number;
+  screened_symbols?: string[];
+  candidates?: RadarCandidate[];
+  recent_rejections?: Gate3RejectionRecord[];
+  timestamp_ist?: string;
+}

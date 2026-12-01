@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import xml.etree.ElementTree as ET
+from collections import deque
 from datetime import timedelta
 from typing import Any, TypeVar
 from urllib.parse import quote_plus
@@ -28,6 +29,7 @@ from app.engine.classifier import AntiLossGuard, RiskConfig, TradeType
 from app.models import (
     AgentReasoning,
     Candle,
+    Gate3RejectionRecord,
     NewsSentimentResult,
     ProductTypeStr,
     RiskAssessment,
@@ -109,6 +111,28 @@ class MultiAgentPipeline:
         self.groww_exec = groww_exec
         self._supabase = supabase_client
         self._gemini_client = gemini_client
+        self._recent_rejections: deque[Gate3RejectionRecord] = deque(maxlen=15)
+
+    def _record_rejection(
+        self, trigger: ScannerTrigger, stage: str, reason: str
+    ) -> None:
+        """Store recent Gate 3 / operational rejection in memory for radar visibility."""
+        self._recent_rejections.appendleft(
+            Gate3RejectionRecord(
+                symbol=trigger.symbol,
+                trade_type=trigger.trade_type,
+                strategy_name=trigger.strategy_name,
+                stage=stage,
+                reason=reason[:220],
+                rejected_at=now_utc(),
+            )
+        )
+
+    def get_recent_rejections(self, limit: int = 10) -> list[Gate3RejectionRecord]:
+        """Return up to ``limit`` most recent in-memory Gate 3 rejections."""
+        if limit <= 0:
+            return []
+        return list(self._recent_rejections)[:limit]
 
     def _get_supabase(self) -> Client:
         return self._supabase if self._supabase is not None else get_supabase()
@@ -690,28 +714,26 @@ class MultiAgentPipeline:
         """Run Operational Safety, AI agents, and Gate 3 Risk Manager; persist proposal."""
         system_state = await self.groww_exec.get_system_state()
         if system_state.trading_mode != "ACTIVE":
-            logger.info(
-                "Trigger ignored for %s: system trading_mode=%s (reason=%s)",
-                trigger.symbol,
-                system_state.trading_mode,
-                system_state.paused_reason,
+            reason = (
+                f"System trading_mode={system_state.trading_mode}"
+                + (f" ({system_state.paused_reason})" if system_state.paused_reason else "")
             )
+            logger.info("Trigger ignored for %s: %s", trigger.symbol, reason)
+            self._record_rejection(trigger, "Operational Safety", reason)
             return None
 
         if await self._has_duplicate_active_order(trigger.symbol):
-            logger.info(
-                "Trigger rejected for %s: duplicate pending proposal or open position exists.",
-                trigger.symbol,
-            )
+            reason = "Duplicate pending proposal or open position exists"
+            logger.info("Trigger rejected for %s: %s.", trigger.symbol, reason)
+            self._record_rejection(trigger, "Operational Safety", reason)
             return None
 
         if trigger.trade_type == "SWING":
             nifty_above_20, _ = self.upstox_feed.get_nifty_regime()
             if not nifty_above_20:
-                logger.info(
-                    "Swing trigger rejected for %s: Nifty 50 below 20 EMA (Market Regime Kill-Switch).",
-                    trigger.symbol,
-                )
+                reason = "Nifty 50 below 20 EMA (Market Regime Kill-Switch)"
+                logger.info("Swing trigger rejected for %s: %s.", trigger.symbol, reason)
+                self._record_rejection(trigger, "Market Regime", reason)
                 return None
 
         tech, news = await asyncio.gather(
@@ -725,6 +747,7 @@ class MultiAgentPipeline:
                 trigger.symbol,
                 tech.summary,
             )
+            self._record_rejection(trigger, "Technical AI", tech.summary)
             return None
 
         if not news.approved:
@@ -734,15 +757,22 @@ class MultiAgentPipeline:
                 news.risk_flag,
                 news.summary,
             )
+            self._record_rejection(
+                trigger,
+                f"News AI ({news.risk_flag})",
+                news.summary,
+            )
             return None
 
         risk = await self._run_risk_manager(trigger, tech, system_state=system_state)
         if not risk.approved:
+            reason = risk.rejection_reason or "Rejected by AntiLossGuard"
             logger.info(
                 "Proposal rejected by Risk Manager for %s: %s",
                 trigger.symbol,
-                risk.rejection_reason,
+                reason,
             )
+            self._record_rejection(trigger, "Risk Manager", reason)
             return None
 
         reasoning = AgentReasoning(

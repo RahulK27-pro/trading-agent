@@ -10,6 +10,7 @@ from app.engine.classifier import (
     TradeType,
 )
 from app.engine.quant_scanner import QuantScanner
+from app.engine.radar import build_radar_snapshot
 
 __all__ = [
     "QuantScanner",
@@ -20,4 +21,5 @@ __all__ = [
     "MarketSnapshot",
     "RiskConfig",
     "ClassificationResult",
+    "build_radar_snapshot",
 ]

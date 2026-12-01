@@ -18,12 +18,13 @@ import {
 } from "lucide-react";
 import { formatIstDateTime, getErrorMessage } from "@/lib/format";
 import { getSupabaseClient } from "@/lib/supabase";
-import type { WatchlistRow } from "@/lib/types";
+import type { RadarResponse, WatchlistRow } from "@/lib/types";
 
 const ISIN_REGEX = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/;
 
 type WatchlistFilter =
   | "ALL"
+  | "SCREENED"
   | "ACTIVE"
   | "PAUSED"
   | "PENDING_SYNC"
@@ -39,6 +40,7 @@ interface SyncNifty200Result {
 
 const FILTER_TABS: ReadonlyArray<{ key: WatchlistFilter; label: string }> = [
   { key: "ALL", label: "All" },
+  { key: "SCREENED", label: "Screened Today" },
   { key: "ACTIVE", label: "Active" },
   { key: "PAUSED", label: "Paused" },
   { key: "PENDING_SYNC", label: "Pending Sync" },
@@ -47,9 +49,12 @@ const FILTER_TABS: ReadonlyArray<{ key: WatchlistFilter; label: string }> = [
 
 function matchesWatchlistFilter(
   row: WatchlistRow,
-  filter: WatchlistFilter
+  filter: WatchlistFilter,
+  screenedSet: Set<string>
 ): boolean {
   switch (filter) {
+    case "SCREENED":
+      return screenedSet.has(row.symbol.toUpperCase());
     case "ACTIVE":
       return row.is_active;
     case "PAUSED":
@@ -75,6 +80,7 @@ export default function WatchlistPage() {
 
   const [searchQuery, setSearchQuery] = useState("");
   const [activeFilter, setActiveFilter] = useState<WatchlistFilter>("ALL");
+  const [screenedSymbols, setScreenedSymbols] = useState<string[]>([]);
 
   const [symbol, setSymbol] = useState("");
   const [isin, setIsin] = useState("");
@@ -109,6 +115,14 @@ export default function WatchlistPage() {
 
   useEffect(() => {
     void fetchWatchlist();
+    fetch("/api/radar", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: RadarResponse | null) => {
+        if (data?.ok && Array.isArray(data.screened_symbols)) {
+          setScreenedSymbols(data.screened_symbols);
+        }
+      })
+      .catch(() => {});
   }, [fetchWatchlist]);
 
   async function handleAddStock(e: React.FormEvent) {
@@ -278,9 +292,15 @@ export default function WatchlistPage() {
     }
   }
 
+  const screenedSet = useMemo(
+    () => new Set(screenedSymbols.map((s) => s.toUpperCase())),
+    [screenedSymbols]
+  );
+
   const filterCounts = useMemo(() => {
     const counts: Record<WatchlistFilter, number> = {
       ALL: rows.length,
+      SCREENED: 0,
       ACTIVE: 0,
       PAUSED: 0,
       PENDING_SYNC: 0,
@@ -288,6 +308,9 @@ export default function WatchlistPage() {
     };
 
     for (const row of rows) {
+      if (screenedSet.has(row.symbol.toUpperCase())) {
+        counts.SCREENED += 1;
+      }
       if (row.is_active) {
         counts.ACTIVE += 1;
       } else {
@@ -302,12 +325,12 @@ export default function WatchlistPage() {
     }
 
     return counts;
-  }, [rows]);
+  }, [rows, screenedSet]);
 
   const filteredRows = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return rows.filter((row) => {
-      if (!matchesWatchlistFilter(row, activeFilter)) {
+      if (!matchesWatchlistFilter(row, activeFilter, screenedSet)) {
         return false;
       }
       if (!query) {
@@ -319,7 +342,7 @@ export default function WatchlistPage() {
         (row.company_name ?? "").toLowerCase().includes(query)
       );
     });
-  }, [rows, activeFilter, searchQuery]);
+  }, [rows, activeFilter, searchQuery, screenedSet]);
 
   const activeCount = filterCounts.ACTIVE;
 
@@ -600,6 +623,11 @@ export default function WatchlistPage() {
                       <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
                         {row.isin}
                       </span>
+                      {screenedSet.has(row.symbol.toUpperCase()) && (
+                        <span className="inline-flex items-center rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300 ring-1 ring-inset ring-sky-500/30">
+                          Screened Today
+                        </span>
+                      )}
                       {isMapped ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 ring-1 ring-inset ring-emerald-500/30">
                           <CheckCircle2 className="h-3 w-3" />
