@@ -289,6 +289,14 @@ export default function DashboardPage() {
       : health.daily_realized_pnl !== undefined
       ? Number(health.daily_realized_pnl)
       : todayRealizedPnl;
+  const activeTier =
+    (health.ok && !health.offline ? health.account_tier : undefined) ??
+    radar?.account_tier ??
+    health.account_tier;
+  const activeRegime =
+    (health.ok && !health.offline ? health.market_regime : undefined) ??
+    radar?.market_regime ??
+    health.market_regime;
 
   function handleProposalActionSuccess(
     proposalId: string,
@@ -381,6 +389,26 @@ export default function DashboardPage() {
               Rulebook Guardrails
             </span>
             <TradingModeBadge mode={tradingMode} />
+            {activeTier && (
+              <span className="inline-flex items-center rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-violet-300 ring-1 ring-inset ring-violet-500/35">
+                {activeTier}
+              </span>
+            )}
+            {activeRegime != null && (
+              <span
+                className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide ring-1 ring-inset ${
+                  activeRegime === 1
+                    ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/35"
+                    : activeRegime === 2
+                    ? "bg-sky-500/15 text-sky-300 ring-sky-500/35"
+                    : activeRegime === 3
+                    ? "bg-amber-500/15 text-amber-300 ring-amber-500/35"
+                    : "bg-rose-500/15 text-rose-300 ring-rose-500/35"
+                }`}
+              >
+                Regime {activeRegime}
+              </span>
+            )}
             {pausedReason && (
               <span className="rounded-md bg-black/30 px-2.5 py-0.5 text-xs text-slate-200">
                 {pausedReason}
@@ -613,6 +641,7 @@ export default function DashboardPage() {
       {/* Developing Setups & Market Window Radar */}
       <ScannerRadarSection
         radar={radar}
+        health={health}
         loading={radarLoading}
         onRefresh={() => void loadRadar()}
       />

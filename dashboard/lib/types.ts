@@ -201,6 +201,11 @@ export interface BackendHealth {
   daily_realized_pnl?: number;
   consecutive_losses?: number;
   peak_equity?: number;
+  account_tier?: string;
+  market_regime?: number;
+  regime_label?: string;
+  size_throttle?: number;
+  india_vix?: number | null;
   timestamp_ist?: string;
   error?: string;
 }
@@ -260,5 +265,10 @@ export interface RadarResponse {
   screened_symbols?: string[];
   candidates?: RadarCandidate[];
   recent_rejections?: Gate3RejectionRecord[];
+  account_tier?: string;
+  market_regime?: number;
+  regime_label?: string;
+  size_throttle?: number;
+  india_vix?: number | null;
   timestamp_ist?: string;
 }

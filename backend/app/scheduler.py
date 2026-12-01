@@ -1,4 +1,4 @@
-"""APScheduler daily market lifecycle orchestration (IST Mon-Fri 08:45 / 09:15 / 09:25-15:25 / 15:05 / 15:30)."""
+"""APScheduler daily market lifecycle orchestration (IST Mon-Fri 08:45 / 09:12 / 09:15 / 09:25-15:25 / 15:05 / 15:30)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from app.broker import (
     sync_watchlist_symbols,
 )
 from app.db import IST, get_supabase, now_ist, now_utc
+from app.engine.regime import (
+    RegimeAssessment,
+    compute_smoothed_breadth,
+    evaluate_market_regime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -324,6 +329,107 @@ class MarketScheduler:
             and not row.get("is_frozen", False)
         ]
 
+    def _evaluate_cached_regime(self) -> RegimeAssessment | None:
+        """Evaluate 4-tier market regime from cached Upstox feed data (0 API calls)."""
+        try:
+            if hasattr(self._upstox_feed, "get_nifty_ema_levels"):
+                nifty_close, ema_20, ema_50, ema_200 = (
+                    self._upstox_feed.get_nifty_ema_levels()
+                )
+            else:
+                nifty_close, ema_20, ema_50, ema_200 = (0.0, 0.0, 0.0, 0.0)
+
+            india_vix = (
+                self._upstox_feed.get_india_vix()
+                if hasattr(self._upstox_feed, "get_india_vix")
+                else None
+            )
+            daily_map = (
+                self._upstox_feed.get_daily_candles_map()
+                if hasattr(self._upstox_feed, "get_daily_candles_map")
+                else {}
+            )
+            breadth_50, breadth_200 = compute_smoothed_breadth(daily_map)
+            return evaluate_market_regime(
+                nifty_close=float(nifty_close),
+                nifty_ema_20=float(ema_20),
+                nifty_ema_50=float(ema_50),
+                nifty_ema_200=float(ema_200),
+                india_vix=india_vix,
+                breadth_50dma_pct=breadth_50,
+                breadth_200dma_pct=breadth_200,
+            )
+        except Exception as exc:
+            logger.warning("Market regime evaluation failed: %s", exc)
+            return None
+
+    async def pre_open_scan(self) -> None:
+        """09:12 IST job: capture pre-open gaps/CPR/circuit bands and evaluate daily regime."""
+        today_ist = now_ist().date()
+        is_trading, reason = is_nse_trading_day(today_ist)
+        if not is_trading:
+            logger.info("Pre-open scan skipped (%s: %s).", today_ist.isoformat(), reason)
+            return
+
+        max_active_keys = max(
+            1, int(getattr(self.settings, "screener_max_active_keys", 80))
+        )
+        keys = list(self._screened_symbol_map.keys())[:max_active_keys]
+        if not keys:
+            try:
+                keys = (await self._fetch_active_unfrozen_keys())[:max_active_keys]
+            except Exception as exc:
+                logger.exception("Failed fetching active keys in pre_open_scan: %s", exc)
+                keys = []
+
+        gaps: dict[str, dict[str, float]] = {}
+        if keys and hasattr(self._upstox_feed, "fetch_preopen_gaps"):
+            try:
+                gaps = await self._upstox_feed.fetch_preopen_gaps(keys)
+            except Exception as exc:
+                logger.exception("Pre-open gap fetch failed: %s", exc)
+
+        gap_candidates = [
+            f"{self._screened_symbol_map.get(k, k)} ({float(v.get('gap_pct', 0.0)):+.2f}%)"
+            for k, v in gaps.items()
+            if 1.5 <= abs(float(v.get("gap_pct", 0.0))) <= 5.0
+        ]
+        logger.info(
+            "Pre-open scan (09:12 IST): captured=%d/%d keys, 1.5%%-5.0%% gaps=%d %s",
+            len(gaps),
+            len(keys),
+            len(gap_candidates),
+            gap_candidates[:10],
+        )
+
+        assessment = self._evaluate_cached_regime()
+        if assessment is not None:
+            vix_str = (
+                f"{assessment.india_vix:.2f}"
+                if assessment.india_vix is not None
+                else "n/a"
+            )
+            b50_str = (
+                f"{assessment.breadth_50dma_pct:.1f}%"
+                if assessment.breadth_50dma_pct is not None
+                else "n/a"
+            )
+            logger.info(
+                "Pre-open Regime: Regime %d (%s) | size_throttle=%.2f | allowed=%s | VIX=%s | breadth_50dma=%s | reasons=%s",
+                assessment.regime,
+                assessment.label,
+                assessment.size_throttle,
+                ",".join(assessment.allowed_modes),
+                vix_str,
+                b50_str,
+                assessment.reasons,
+            )
+            if assessment.regime == 4:
+                reasons_text = "; ".join(assessment.reasons) or "Deep Risk-Off conditions"
+                await self._notify(
+                    f"🛑 Regime 4 Active (Cash Preservation | 0% Size): {reasons_text}"
+                )
+
     async def market_open(self) -> None:
         """09:15 IST job: subscribe Upstox WebSocket v3 if trading day and not PAUSED."""
         today_ist = now_ist().date()
@@ -453,10 +559,10 @@ class MarketScheduler:
             )
             gain_pct = (profit_per_share / entry_price) * 100.0
 
-            # 2. Breakeven Lock (+1.5R Intraday or +5% Swing)
+            # 2. Breakeven Lock (+1.5R Intraday or +6.0% Swing)
             if not breakeven_locked and (
                 (trade_type == "INTRADAY" and r_multiple >= 1.5)
-                or (trade_type == "SWING" and gain_pct >= 5.0)
+                or (trade_type == "SWING" and gain_pct >= 6.0)
             ):
                 locked = await self._groww_exec.lock_breakeven_stop(trade)
                 if locked:
@@ -665,6 +771,33 @@ class MarketScheduler:
         except Exception as exc:
             logger.exception("Failed to summarize daily executed trades at EOD: %s", exc)
 
+        assessment = self._evaluate_cached_regime()
+        if assessment is not None:
+            b50_str = (
+                f"{assessment.breadth_50dma_pct:.1f}%"
+                if assessment.breadth_50dma_pct is not None
+                else "n/a"
+            )
+            b200_str = (
+                f"{assessment.breadth_200dma_pct:.1f}%"
+                if assessment.breadth_200dma_pct is not None
+                else "n/a"
+            )
+            vix_str = (
+                f"{assessment.india_vix:.2f}"
+                if assessment.india_vix is not None
+                else "n/a"
+            )
+            logger.info(
+                "EOD Market Regime & Breadth: Regime %d (%s) | size_throttle=%.2f | VIX=%s | breadth_50dma=%s | breadth_200dma=%s",
+                assessment.regime,
+                assessment.label,
+                assessment.size_throttle,
+                vix_str,
+                b50_str,
+                b200_str,
+            )
+
         mode = "PAPER" if getattr(self.settings, "paper_trading", True) else "LIVE"
         summary = (
             f"Market Close ({mode}): trades={trade_count}, "
@@ -680,6 +813,22 @@ class MarketScheduler:
             logger.info("Active market hours detected on startup; running recovery...")
             await self.pre_market_prep()
             await self.market_open()
+            if self._market_session_active and hasattr(
+                self._upstox_feed, "backfill_intraday_candles"
+            ):
+                backfill_keys = (
+                    list(self._screened_symbol_map.keys())
+                    or await self._fetch_active_unfrozen_keys()
+                )
+                if backfill_keys:
+                    backfilled = await self._upstox_feed.backfill_intraday_candles(
+                        backfill_keys
+                    )
+                    logger.info(
+                        "Session recovery backfilled intraday candles for %d/%d keys.",
+                        backfilled,
+                        len(backfill_keys),
+                    )
         except asyncio.CancelledError:
             logger.info("Market session recovery task cancelled.")
             raise
@@ -696,6 +845,15 @@ class MarketScheduler:
                 hour=8,
                 minute=45,
                 id="pre_market_prep",
+                replace_existing=True,
+            )
+            self._scheduler.add_job(
+                self.pre_open_scan,
+                trigger="cron",
+                day_of_week="mon-fri",
+                hour=9,
+                minute=12,
+                id="pre_open_scan",
                 replace_existing=True,
             )
             self._scheduler.add_job(

@@ -542,7 +542,7 @@ def _build_breakout_sequence() -> list[Candle]:
     price = 498.0
     for idx in range(24):
         open_p = round(price, 2)
-        price += 0.4 if idx % 2 == 0 else -0.3
+        price += 0.4 if idx % 2 == 0 else -0.45
         close_p = round(price, 2)
         high_p = round(max(open_p, close_p) + 0.3, 2)
         low_p = round(min(open_p, close_p) - 0.3, 2)
@@ -944,7 +944,7 @@ async def test_end_to_end_paper_breakout_to_telegram_and_approve(
         assert proposal["product_type"] == "MIS"
         assert proposal["strategy_name"] == "ORB"
         assert proposal["quantity"] == 7
-        assert proposal["estimated_fees"] == 13.2
+        assert proposal["estimated_fees"] == 13.06
         assert proposal["net_risk_reward"] >= 2.0
 
         reasoning = proposal["agent_reasoning"]
@@ -1781,7 +1781,7 @@ def test_api_radar_developing_setups_and_window(
     sb = MockSupabaseClient()
     app = create_app(settings=settings, supabase_client=sb)
 
-    midday_tuesday = datetime(2026, 12, 1, 13, 30, 0, tzinfo=IST)
+    midday_tuesday = datetime(2026, 12, 1, 12, 45, 0, tzinfo=IST)
     monkeypatch.setattr("app.engine.radar.now_ist", lambda: midday_tuesday)
 
     with TestClient(app) as client:
@@ -1854,14 +1854,15 @@ def test_api_radar_developing_setups_and_window(
         data = resp.json()
 
         assert data["market_open_day"] is True
-        assert data["window_code"] == "MIDDAY_PAUSE"
+        assert data["window_code"] == "MIDDAY_FREEZE"
+        assert data["account_tier"] == "PHASE_1"
         assert data["screened_count"] == 2
         assert data["warmed_up_count"] == 1
         assert data["screened_symbols"] == ["HDFCBANK", "RELIANCE"]
         assert len(data["candidates"]) == 2
         assert data["candidates"][0]["symbol"] == "HDFCBANK"
         assert data["candidates"][0]["bars_1m"] == 24
-        assert "14:00 IST" in data["candidates"][0]["blocker"]
+        assert "13:30 IST" in data["candidates"][0]["blocker"]
         assert data["candidates"][1]["symbol"] == "RELIANCE"
         assert data["candidates"][1]["blocker"] == "Warming up (0/21 bars)"
 

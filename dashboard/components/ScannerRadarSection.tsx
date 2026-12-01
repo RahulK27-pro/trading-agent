@@ -11,12 +11,26 @@ import {
 } from "lucide-react";
 import { StrategyBadge, TradeTypeBadge } from "@/components/StatusBadges";
 import { formatInr, formatIstTime } from "@/lib/format";
-import type { RadarCandidate, RadarResponse } from "@/lib/types";
+import type { BackendHealth, RadarCandidate, RadarResponse } from "@/lib/types";
 
 interface ScannerRadarSectionProps {
   radar: RadarResponse | null;
+  health?: BackendHealth | null;
   loading: boolean;
   onRefresh: () => void;
+}
+
+function regimeBadgeClass(regime: number): string {
+  if (regime === 1) {
+    return "bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-500/30";
+  }
+  if (regime === 2) {
+    return "bg-sky-500/15 text-sky-300 ring-1 ring-inset ring-sky-500/30";
+  }
+  if (regime === 3) {
+    return "bg-amber-500/15 text-amber-300 ring-1 ring-inset ring-amber-500/30";
+  }
+  return "bg-rose-500/15 text-rose-300 ring-1 ring-inset ring-rose-500/30";
 }
 
 function blockerBadgeClass(blocker: string): string {
@@ -67,6 +81,7 @@ function ReadinessBar({ score }: { score: number }) {
 
 export function ScannerRadarSection({
   radar,
+  health,
   loading,
   onRefresh,
 }: ScannerRadarSectionProps) {
@@ -76,9 +91,22 @@ export function ScannerRadarSection({
   const rejections = radar?.recent_rejections ?? [];
   const isOffline = !radar || radar.offline || !radar.ok;
 
+  const hasLiveHealth = Boolean(health && health.ok && !health.offline);
+  const marketRegime =
+    (hasLiveHealth ? health?.market_regime : undefined) ?? radar?.market_regime;
+  const regimeLabel =
+    (hasLiveHealth ? health?.regime_label : undefined) ?? radar?.regime_label;
+  const sizeThrottle =
+    (hasLiveHealth ? health?.size_throttle : undefined) ?? radar?.size_throttle;
+  const accountTier =
+    (hasLiveHealth ? health?.account_tier : undefined) ?? radar?.account_tier;
+  const indiaVix =
+    (hasLiveHealth ? health?.india_vix : undefined) ?? radar?.india_vix;
+
   const isActiveWindow =
     radar?.window_code === "GAP_AND_GO" ||
     radar?.window_code === "MORNING_ACTIVE" ||
+    radar?.window_code === "PRIME_INSTITUTIONAL" ||
     radar?.window_code === "MORNING_MIS" ||
     radar?.window_code === "AFTERNOON_MIS" ||
     radar?.window_code === "CLOSING_SWING";
@@ -132,6 +160,34 @@ export function ScannerRadarSection({
 
         {!isOffline && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+            {marketRegime != null && (
+              <span
+                className={`rounded-md px-2 py-0.5 font-semibold ${regimeBadgeClass(
+                  marketRegime
+                )}`}
+              >
+                Regime {marketRegime} ({regimeLabel ?? "NEUTRAL"}) ·{" "}
+                {Math.round((sizeThrottle ?? 1) * 100)}% Size
+              </span>
+            )}
+            {accountTier && (
+              <span className="rounded-md bg-violet-500/15 px-2 py-0.5 font-semibold text-violet-300 ring-1 ring-inset ring-violet-500/30">
+                Tier: {accountTier}
+              </span>
+            )}
+            {indiaVix != null && (
+              <span
+                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${
+                  indiaVix > 25
+                    ? "bg-rose-500/15 text-rose-300 ring-rose-500/30"
+                    : indiaVix >= 22
+                    ? "bg-amber-500/15 text-amber-300 ring-amber-500/30"
+                    : "bg-slate-800/90 text-slate-300 ring-slate-700"
+                }`}
+              >
+                VIX {indiaVix.toFixed(1)}
+              </span>
+            )}
             <span
               className={`rounded-md px-2 py-0.5 font-semibold ${
                 radar?.nifty_above_20_ema && radar?.nifty_above_50_ema

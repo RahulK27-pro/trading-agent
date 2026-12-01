@@ -21,6 +21,11 @@ from app.broker import GrowwExecutor, UpstoxFeedManager, seed_nifty200_watchlist
 from app.config import Settings, get_settings
 from app.db import get_supabase, now_ist, now_utc, set_supabase_client
 from app.engine import MultiAgentPipeline, QuantScanner, build_radar_snapshot
+from app.engine.regime import (
+    RegimeAssessment,
+    compute_smoothed_breadth,
+    evaluate_market_regime,
+)
 from app.models import (
     Candle,
     HealthResponse,
@@ -83,11 +88,15 @@ async def _read_system_state(groww_exec: Any, sb: Any) -> SystemStateRecord | No
             if isinstance(mode, str):
                 raw_pnl = getattr(state, "daily_realized_pnl", 0.0)
                 raw_losses = getattr(state, "consecutive_losses", 0)
+                raw_equity = getattr(state, "account_equity", 2000.0)
                 raw_peak = getattr(state, "peak_equity", 2000.0)
                 raw_reason = getattr(state, "paused_reason", None)
                 return SystemStateRecord(
                     trading_mode=mode,  # type: ignore[arg-type]
                     paused_reason=raw_reason if isinstance(raw_reason, str) else None,
+                    account_equity=float(raw_equity)
+                    if isinstance(raw_equity, (int, float))
+                    else 2000.0,
                     daily_realized_pnl=float(raw_pnl)
                     if isinstance(raw_pnl, (int, float))
                     else 0.0,
@@ -473,6 +482,39 @@ def create_app(
             "health": "/api/health",
         }
 
+    def _evaluate_health_regime(upstox_feed_mgr: Any) -> RegimeAssessment:
+        """Compute 4-tier market regime from cached Upstox feed data (0 API calls)."""
+        if upstox_feed_mgr is not None and hasattr(
+            upstox_feed_mgr, "get_nifty_ema_levels"
+        ):
+            nifty_close, ema_20, ema_50, ema_200 = (
+                upstox_feed_mgr.get_nifty_ema_levels()
+            )
+        else:
+            nifty_close, ema_20, ema_50, ema_200 = (0.0, 0.0, 0.0, 0.0)
+
+        india_vix = (
+            upstox_feed_mgr.get_india_vix()
+            if upstox_feed_mgr is not None and hasattr(upstox_feed_mgr, "get_india_vix")
+            else None
+        )
+        daily_map = (
+            upstox_feed_mgr.get_daily_candles_map()
+            if upstox_feed_mgr is not None
+            and hasattr(upstox_feed_mgr, "get_daily_candles_map")
+            else {}
+        )
+        breadth_50, breadth_200 = compute_smoothed_breadth(daily_map)
+        return evaluate_market_regime(
+            nifty_close=float(nifty_close),
+            nifty_ema_20=float(ema_20),
+            nifty_ema_50=float(ema_50),
+            nifty_ema_200=float(ema_200),
+            india_vix=india_vix,
+            breadth_50dma_pct=breadth_50,
+            breadth_200dma_pct=breadth_200,
+        )
+
     @fastapi_app.api_route(
         "/api/health",
         methods=["GET", "HEAD"],
@@ -512,6 +554,7 @@ def create_app(
         daily_realized_pnl = 0.0
         consecutive_losses = 0
         peak_equity = float(cfg.total_capital)
+        current_equity = float(cfg.total_capital)
 
         sys_state = await _read_system_state(groww_exec, getattr(state, "supabase", None))
         if sys_state is not None:
@@ -519,6 +562,10 @@ def create_app(
             daily_realized_pnl = float(sys_state.daily_realized_pnl)
             consecutive_losses = int(sys_state.consecutive_losses)
             peak_equity = float(sys_state.peak_equity)
+            current_equity = float(sys_state.account_equity)
+
+        account_tier = cfg.get_account_tier(current_equity)
+        regime = _evaluate_health_regime(upstox_feed)
 
         return HealthResponse(
             status="ok" if scheduler_running else "degraded",
@@ -533,6 +580,11 @@ def create_app(
             daily_realized_pnl=daily_realized_pnl,
             consecutive_losses=consecutive_losses,
             peak_equity=peak_equity,
+            account_tier=account_tier,
+            market_regime=regime.regime,
+            regime_label=regime.label,
+            size_throttle=regime.size_throttle,
+            india_vix=regime.india_vix,
             timestamp_ist=now_ist().isoformat(),
         )
 

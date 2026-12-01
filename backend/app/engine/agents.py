@@ -24,8 +24,14 @@ except ImportError:  # pragma: no cover - optional in environments without SDK
 
 from app.broker.groww_exec import GrowwExecutor
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager
+from app.config import calculate_groww_round_trip_fee
 from app.db import get_supabase, now_utc
-from app.engine.classifier import AntiLossGuard, RiskConfig, TradeType
+from app.engine.anti_loss import AntiLossGuard, RiskConfig, TradeType
+from app.engine.regime import (
+    RegimeAssessment,
+    compute_smoothed_breadth,
+    evaluate_market_regime,
+)
 from app.models import (
     AgentReasoning,
     Candle,
@@ -133,6 +139,23 @@ class MultiAgentPipeline:
         if limit <= 0:
             return []
         return list(self._recent_rejections)[:limit]
+
+    def _evaluate_current_regime(self) -> RegimeAssessment:
+        """Compute current 4-tier market regime from cached Upstox Nifty, VIX, and breadth."""
+        nifty_close, ema_20, ema_50, ema_200 = self.upstox_feed.get_nifty_ema_levels()
+        india_vix = self.upstox_feed.get_india_vix()
+        breadth_50, breadth_200 = compute_smoothed_breadth(
+            self.upstox_feed.get_daily_candles_map()
+        )
+        return evaluate_market_regime(
+            nifty_close=nifty_close,
+            nifty_ema_20=ema_20,
+            nifty_ema_50=ema_50,
+            nifty_ema_200=ema_200,
+            india_vix=india_vix,
+            breadth_50dma_pct=breadth_50,
+            breadth_200dma_pct=breadth_200,
+        )
 
     def _get_supabase(self) -> Client:
         return self._supabase if self._supabase is not None else get_supabase()
@@ -333,7 +356,11 @@ class MultiAgentPipeline:
         )
 
     async def _run_technical_agent(
-        self, trigger: ScannerTrigger
+        self,
+        trigger: ScannerTrigger,
+        *,
+        regime: RegimeAssessment | None = None,
+        system_state: SystemStateRecord | None = None,
     ) -> TechnicalPrediction:
         """Analyze multi-timeframe price action and RULEBOOK constraints via Gemini."""
         stock_5m, stock_15m, stock_day, nifty_5m, nifty_15m = await asyncio.gather(
@@ -354,21 +381,39 @@ class MultiAgentPipeline:
         if not nifty_5m:
             nifty_5m = self.upstox_feed.get_candles(NIFTY_50_KEY, "1m", 20)
 
+        equity = (
+            float(system_state.account_equity)
+            if system_state is not None
+            else float(getattr(self.settings, "total_capital", 2000.0))
+        )
+        risk_cfg = RiskConfig.from_settings(
+            self.settings, current_equity=equity, use_dynamic_fees=True
+        )
+        active_regime = regime or self._evaluate_current_regime()
         is_swing = trigger.trade_type == "SWING"
-        cnc_fee = float(getattr(self.settings, "cnc_round_trip_fee", 39.70))
-        mis_fee = float(getattr(self.settings, "mis_round_trip_fee", 13.20))
         max_fee_ratio = float(getattr(self.settings, "max_fee_to_profit_ratio", 0.20))
-        if is_swing:
-            min_gross = cnc_fee / max_fee_ratio
-            target_expectation = (
-                f"+11.5% to +15%+ (Min Net R:R 1:2.5 for CNC Swing; target gross profit MUST exceed "
-                f"INR {min_gross:.2f} so INR {cnc_fee:.2f} CNC fee stays < 20%)"
+        max_cap = risk_cfg.max_cnc_capital if is_swing else risk_cfg.max_mis_capital
+        est_qty = max(1, int(max_cap // max(float(trigger.trigger_price), 1.0)))
+        est_order_value = est_qty * max(float(trigger.trigger_price), 0.0)
+        if est_order_value > 0.0:
+            est_fee = calculate_groww_round_trip_fee(
+                est_order_value, "CNC" if is_swing else "MIS", 1
             )
         else:
-            min_gross = mis_fee / max_fee_ratio
+            est_fee = (
+                risk_cfg.cnc_round_trip_fee if is_swing else risk_cfg.mis_round_trip_fee
+            )
+        min_gross = est_fee / max_fee_ratio
+
+        if is_swing:
+            target_expectation = (
+                f"+11.5% to +15%+ (Min Net R:R 1:2.5 for CNC Swing; target gross profit MUST exceed "
+                f"INR {min_gross:.2f} so INR {est_fee:.2f} dynamic CNC fee stays < 20%)"
+            )
+        else:
             target_expectation = (
                 f"+2.0% to +2.5%+ (Min Net R:R 1:2.0 for MIS Intraday; target gross profit MUST exceed "
-                f"INR {min_gross:.2f} so INR {mis_fee:.2f} MIS fee stays < 20%)"
+                f"INR {min_gross:.2f} so INR {est_fee:.2f} dynamic MIS fee stays < 20%)"
             )
         max_stop_ref = (
             f"<= 1.5 * ATR(14) ({1.5 * trigger.atr_14:.2f} pts)"
@@ -379,6 +424,12 @@ class MultiAgentPipeline:
         prompt = (
             "You are an institutional Indian NSE quantitative technical analyst.\n"
             f"Evaluate this {trigger.trade_type} trigger under strict RULEBOOK.md rules:\n"
+            f"- Account Tier: {risk_cfg.account_tier} (Equity INR {equity:,.2f}, "
+            f"Max Risk/Trade=INR {risk_cfg.max_risk_per_trade:,.2f}, "
+            f"Max Open Positions={risk_cfg.max_open_positions})\n"
+            f"- Market Regime: Regime {active_regime.regime} ({active_regime.label}, "
+            f"Size Throttle={active_regime.size_throttle:.2f}x, "
+            f"Allowed Modes={','.join(active_regime.allowed_modes)})\n"
             f"- Strategy: {trigger.strategy_name} (is_episodic_pivot={trigger.is_episodic_pivot})\n"
             f"- Target Expectation: {target_expectation}\n"
             f"- Stop-Loss Cap: {max_stop_ref}. NEVER widen stops beyond this cap.\n"
@@ -576,8 +627,9 @@ class MultiAgentPipeline:
         trigger: ScannerTrigger,
         tech: TechnicalPrediction,
         system_state: SystemStateRecord | None = None,
+        regime: RegimeAssessment | None = None,
     ) -> RiskAssessment:
-        """Gate 3 deterministic AntiLossGuard checks with fee-adjusted R:R."""
+        """Gate 3 deterministic AntiLossGuard checks with dynamic Groww fees and regime throttle."""
         state = system_state or await self.groww_exec.get_system_state()
         open_positions = await self.groww_exec.get_open_positions()
         open_positions_count = len(open_positions)
@@ -588,9 +640,12 @@ class MultiAgentPipeline:
             "CNC" if trade_type_enum == TradeType.SWING else "MIS"
         )
         risk_cfg = RiskConfig.from_settings(
-            self.settings, current_equity=float(state.account_equity)
+            self.settings,
+            current_equity=float(state.account_equity),
+            use_dynamic_fees=True,
         )
         guard = AntiLossGuard(risk_cfg)
+        active_regime = regime or self._evaluate_current_regime()
 
         entry = float(tech.entry_price)
         sl = float(tech.stop_loss)
@@ -653,6 +708,7 @@ class MultiAgentPipeline:
             daily_intraday_entries=int(state.daily_intraday_entries),
             peak_equity=float(state.peak_equity),
             current_equity=float(state.account_equity),
+            size_throttle=active_regime.size_throttle,
         )
 
         if not is_valid:
@@ -728,16 +784,21 @@ class MultiAgentPipeline:
             self._record_rejection(trigger, "Operational Safety", reason)
             return None
 
-        if trigger.trade_type == "SWING":
-            nifty_above_20, _ = self.upstox_feed.get_nifty_regime()
-            if not nifty_above_20:
-                reason = "Nifty 50 below 20 EMA (Market Regime Kill-Switch)"
-                logger.info("Swing trigger rejected for %s: %s.", trigger.symbol, reason)
-                self._record_rejection(trigger, "Market Regime", reason)
-                return None
+        regime = self._evaluate_current_regime()
+        if regime.regime == 4:
+            reason = f"Regime 4 Cash Preservation ({'; '.join(regime.reasons) or regime.label})"
+            logger.info("Trigger rejected for %s: %s", trigger.symbol, reason)
+            self._record_rejection(trigger, "Market Regime", reason)
+            return None
+
+        if trigger.trade_type == "SWING" and "SWING" not in regime.allowed_modes:
+            reason = f"Swing blocked in Market Regime {regime.regime} ({regime.label})"
+            logger.info("Swing trigger rejected for %s: %s.", trigger.symbol, reason)
+            self._record_rejection(trigger, "Market Regime", reason)
+            return None
 
         tech, news = await asyncio.gather(
-            self._run_technical_agent(trigger),
+            self._run_technical_agent(trigger, regime=regime, system_state=system_state),
             self._run_news_agent(trigger),
         )
 
@@ -764,7 +825,9 @@ class MultiAgentPipeline:
             )
             return None
 
-        risk = await self._run_risk_manager(trigger, tech, system_state=system_state)
+        risk = await self._run_risk_manager(
+            trigger, tech, system_state=system_state, regime=regime
+        )
         if not risk.approved:
             reason = risk.rejection_reason or "Rejected by AntiLossGuard"
             logger.info(

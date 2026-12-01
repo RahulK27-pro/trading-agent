@@ -55,6 +55,26 @@ class DailyStockStats(BaseModel):
     rsi_2: float = 50.0
     above_50_dma: bool = False
     above_200_dma: bool = False
+    ema_200: float = 0.0
+    atr_50: float = 0.0
+    low_52w: float = 0.0
+    range_1m_pct: float = 0.0
+    pdh: float = 0.0  # Previous Day High
+    pdl: float = 0.0  # Previous Day Low
+    pdc: float = 0.0  # Previous Day Close
+    cpr_pivot: float = 0.0
+    cpr_bc: float = 0.0
+    cpr_tc: float = 0.0
+    cpr_width_pct: float = 0.0
+    is_narrow_cpr: bool = False  # cpr_width_pct < 0.25%
+    is_wide_cpr: bool = False  # cpr_width_pct > 0.50%
+    virgin_cprs: list[tuple[float, float]] = Field(
+        default_factory=list
+    )  # untouched prior 1-3d (bc, tc) bands
+    weekly_avwap: float = 0.0
+    upper_circuit_limit: float = 0.0
+    lower_circuit_limit: float = 0.0
+    circuit_band_pct: float | None = None
     computed_at: datetime | None = None
 
 
@@ -91,6 +111,10 @@ class WatchlistItem(BaseModel):
     is_asm_gsm: bool = False
     is_frozen: bool = False
     freeze_reason: str | None = None
+    sector: str | None = None
+    is_esm: bool = False
+    is_t2t: bool = False
+    promoter_pledge_pct: float | None = None
 
 
 class ScannerTrigger(BaseModel):
@@ -258,6 +282,11 @@ class HealthResponse(BaseModel):
     daily_realized_pnl: float = 0.0
     consecutive_losses: int = 0
     peak_equity: float = 2000.0
+    account_tier: str = "PHASE_1"
+    market_regime: int = 2
+    regime_label: str = "Neutral / Rotational"
+    size_throttle: float = 1.0
+    india_vix: float | None = None
     timestamp_ist: str
 
 
@@ -306,4 +335,9 @@ class RadarResponse(BaseModel):
     screened_symbols: list[str] = Field(default_factory=list)
     candidates: list[RadarCandidate] = Field(default_factory=list)
     recent_rejections: list[Gate3RejectionRecord] = Field(default_factory=list)
+    account_tier: str = "PHASE_1"
+    market_regime: int = 2
+    regime_label: str = "Neutral / Rotational"
+    size_throttle: float = 1.0
+    india_vix: float | None = None
     timestamp_ist: str

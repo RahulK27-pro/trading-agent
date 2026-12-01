@@ -1,4 +1,4 @@
-"""In-memory scanner radar snapshot (developing setups, active windows, Gate-3 rejections)."""
+"""In-memory scanner radar snapshot (developing setups, NSE 2026 windows, regime & rejections)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,13 @@ from typing import Any
 
 from app.broker.holidays import is_nse_trading_day
 from app.db import IST, now_ist
-from app.engine.classifier import RiskConfig
+from app.engine.anti_loss import RiskConfig
 from app.engine.quant_scanner import MIN_BARS_REQUIRED
+from app.engine.regime import (
+    RegimeAssessment,
+    compute_smoothed_breadth,
+    evaluate_market_regime,
+)
 from app.models import (
     Candle,
     DailyStockStats,
@@ -22,30 +27,68 @@ from app.models import (
 def describe_market_window(
     now_t: time, *, is_trading_day: bool, holiday_reason: str | None = None
 ) -> tuple[str, str, str | None]:
-    """Return ``(window_code, window_label, next_window_label)`` for IST time."""
+    """Return ``(window_code, window_label, next_window_label)`` for NSE 2026 IST schedule."""
     if not is_trading_day:
         reason = holiday_reason or "Market holiday / weekend"
-        return ("CLOSED", f"Market Closed ({reason})", "Opens 09:15 IST next trading day")
+        return ("CLOSED", f"Market Closed ({reason})", "Opens 09:12 IST next trading day")
 
+    if now_t < time(9, 12):
+        return ("PRE_OPEN", "Pre-Market Prep", "Pre-Open Scan starts 09:12 IST")
     if now_t < time(9, 15):
-        return ("PRE_OPEN", "Pre-Market Prep", "Gap-and-Go opens 09:25 IST")
+        return (
+            "PRE_OPEN_SCAN",
+            "Pre-Open Scan (09:12–09:15)",
+            "Opening Noise Guard starts 09:15 IST",
+        )
     if now_t < time(9, 25):
-        return ("OPEN_NOISE", "Opening Noise Guard (09:15–09:25)", "Gap-and-Go opens 09:25 IST")
+        return (
+            "OPEN_NOISE",
+            "Opening Noise Guard (09:15–09:25)",
+            "Gap-and-Go opens 09:25 IST",
+        )
     if now_t < time(9, 30):
-        return ("GAP_AND_GO", "Gap-and-Go Only (09:25–09:30)", "Swing & ORB open 09:30 IST")
+        return (
+            "GAP_AND_GO",
+            "Gap-and-Go Only (09:25–09:30)",
+            "Prime Institutional opens 09:30 IST",
+        )
     if now_t <= time(10, 15):
-        return ("MORNING_ACTIVE", "Swing + ORB + Gap-and-Go Active", "Intraday MIS continues until 12:00 IST")
-    if now_t <= time(12, 0):
-        return ("MORNING_MIS", "Intraday MIS Active (10:15–12:00)", "Midday pause starts 12:00 IST")
-    if now_t < time(14, 0):
-        return ("MIDDAY_PAUSE", "Midday Pause (12:00–14:00)", "Afternoon MIS opens 14:00 IST")
+        return (
+            "MORNING_ACTIVE",
+            "Prime Institutional: Swing + ORB + Gap-and-Go (09:30–10:15)",
+            "Prime Intraday continues until 12:00 IST",
+        )
+    if now_t < time(12, 0):
+        return (
+            "PRIME_INSTITUTIONAL",
+            "Prime Institutional Intraday (10:15–12:00)",
+            "Midday Entry Freeze starts 12:00 IST",
+        )
+    if now_t < time(13, 30):
+        return (
+            "MIDDAY_FREEZE",
+            "Midday Entry Freeze (12:00–13:30)",
+            "Afternoon Retests/MIS opens 13:30 IST",
+        )
     if now_t <= time(14, 30):
-        return ("AFTERNOON_MIS", "Afternoon MIS Active (14:00–14:30)", "Closing Swing opens 15:00 IST")
+        return (
+            "AFTERNOON_MIS",
+            "Afternoon Retests & MIS Active (13:30–14:30)",
+            "Swing Close opens 15:00 IST",
+        )
     if now_t < time(15, 0):
-        return ("WAIT_SWING", "Between Windows (14:30–15:00)", "Closing CNC Swing opens 15:00 IST")
-    if now_t <= time(15, 20):
-        return ("CLOSING_SWING", "Closing CNC Swing Active (15:00–15:20)", "MIS square-off / EOD closeout")
-    return ("EOD_CLOSE", "Post-Entry Cutoff (15:20+)", "Next session 09:15 IST")
+        return (
+            "WAIT_SWING",
+            "Between Windows (14:30–15:00)",
+            "Swing Close opens 15:00 IST",
+        )
+    if now_t <= time(15, 15):
+        return (
+            "CLOSING_SWING",
+            "Swing Close Active (15:00–15:15)",
+            "Post-Entry / EOD closeout at 15:15 IST",
+        )
+    return ("EOD_CLOSE", "Post-Entry / EOD Closeout (15:15+)", "Next session 09:12 IST")
 
 
 def _compute_intraday_vwap(candles: list[Candle], current_date: Any) -> float | None:
@@ -76,12 +119,12 @@ def _is_window_open_for(now_t: time, trade_type: TradeTypeStr, gap_pct: float) -
     """Check whether Gate 1 permits ``trade_type`` at ``now_t``."""
     if trade_type == "SWING":
         return (time(9, 30) <= now_t <= time(10, 15)) or (
-            time(15, 0) <= now_t <= time(15, 20)
+            time(15, 0) <= now_t <= time(15, 15)
         )
     if time(9, 25) <= now_t < time(9, 30):
-        return 2.0 <= abs(gap_pct) <= 5.0
-    return (time(9, 30) <= now_t <= time(12, 0)) or (
-        time(14, 0) <= now_t <= time(14, 30)
+        return 1.5 <= abs(gap_pct) <= 5.0
+    return (time(9, 30) <= now_t < time(12, 0)) or (
+        time(13, 30) <= now_t <= time(14, 30)
     )
 
 
@@ -95,9 +138,27 @@ def _next_window_hint(now_t: time, trade_type: TradeTypeStr) -> str:
         return "Window closed (Next session)"
     if now_t < time(9, 30):
         return "Window closed (MIS 09:30 IST)"
-    if now_t < time(14, 0):
-        return "Window closed (MIS 14:00 IST)"
+    if time(12, 0) <= now_t < time(13, 30):
+        return "Midday Entry Freeze (MIS 13:30 IST)"
     return "Window closed (Next session)"
+
+
+def _near_level(price: float, level: float | None, tolerance: float = 0.004) -> bool:
+    """Return True when price is within `tolerance` relative distance of a key level."""
+    if level is None or level <= 0.0 or price <= 0.0:
+        return False
+    return abs(price - level) / level <= tolerance
+
+
+def _near_virgin_cpr(ltp: float, stats: DailyStockStats) -> bool:
+    """Return True when price is within 0.4% of any untouched Virgin CPR band."""
+    for raw_bc, raw_tc in stats.virgin_cprs:
+        bc, tc = min(raw_bc, raw_tc), max(raw_bc, raw_tc)
+        if bc <= 0.0 or tc <= 0.0:
+            continue
+        if bc * 0.996 <= ltp <= tc * 1.004:
+            return True
+    return False
 
 
 def _infer_likely_setup(
@@ -108,56 +169,62 @@ def _infer_likely_setup(
     rvol: float,
     gap_pct: float,
     vwap_dist_pct: float | None,
-    nifty_bullish: bool,
+    regime: RegimeAssessment,
 ) -> tuple[TradeTypeStr, str, float]:
     """Return ``(likely_trade_type, likely_setup, base_score)`` from cached metrics."""
     above_50 = ltp > stats.sma_50 if stats.sma_50 > 0 else stats.above_50_dma
     above_200 = ltp > stats.sma_200 if stats.sma_200 > 0 else stats.above_200_dma
+    swing_allowed = "SWING" in regime.allowed_modes
 
     # Check Swing affinity
     swing_score = 0.0
-    swing_setup = "Qullamaggie Momentum"
-    if stats.adr_pct >= 3.0 and above_50 and above_200:
-        swing_score += 38.0
-        if nifty_bullish:
+    swing_setup = "VCP SEPA"
+    if (stats.adr_pct >= 3.0 or abs(gap_pct) >= 5.0) and above_50 and above_200:
+        swing_score += 36.0
+        if swing_allowed:
             swing_score += 18.0
         if abs(gap_pct) >= 5.0 and rvol >= 1.5:
             swing_setup = "Episodic Pivot"
-            swing_score += 22.0
-        elif stats.rsi_2 < 15.0:
-            swing_setup = "Connors RSI-2"
+            swing_score += 24.0
+        elif stats.high_52w > 0 and ltp >= 0.95 * stats.high_52w:
+            swing_setup = "Darvas Box"
             swing_score += 20.0
-        elif stats.ema_20 > 0 and abs(ltp - stats.ema_20) / stats.ema_20 <= 0.035:
-            swing_setup = "Minervini SEPA Pullback"
+        elif stats.sma_50 > stats.sma_150 > stats.sma_200 > 0 and stats.high_52w > 0 and ltp >= 0.75 * stats.high_52w:
+            swing_setup = "VCP SEPA"
             swing_score += 18.0
+        elif stats.ema_20 > 0 and abs(ltp - stats.ema_20) / stats.ema_20 <= 0.035:
+            swing_setup = "20/50 DMA Pullback"
+            swing_score += 16.0
         else:
-            swing_score += min(20.0, rvol * 8.0)
+            swing_score += min(18.0, rvol * 7.0)
 
     # Check Intraday MIS affinity
     mis_score = 0.0
-    mis_setup = (
-        "ORB"
-        if time(9, 30) <= now_t <= time(10, 30)
-        else "Institutional VWAP Pullback"
-    )
-    if 1.5 <= stats.adr_pct <= 4.0:
-        mis_score += 26.0
+    mis_setup = "ORB" if time(9, 30) <= now_t <= time(10, 30) else "VWAP Pullback"
+    if 1.0 <= stats.adr_pct <= 6.0:
+        mis_score += 24.0
         mis_score += min(36.0, (rvol / 2.0) * 36.0)
-        if 2.0 <= abs(gap_pct) <= 5.0 and now_t <= time(10, 15):
+        if 1.5 <= abs(gap_pct) <= 5.0 and now_t <= time(10, 15):
             mis_setup = "Gap-and-Go"
+            mis_score += 20.0
+        elif _near_virgin_cpr(ltp, stats) and now_t <= time(14, 0):
+            mis_setup = "Virgin CPR Reversal"
+            mis_score += 20.0
+        elif stats.is_narrow_cpr and not stats.is_wide_cpr and now_t <= time(11, 30):
+            mis_setup = "Narrow CPR Breakout"
+            mis_score += 19.0
+        elif _near_level(ltp, stats.pdh) or _near_level(ltp, stats.pdl):
+            mis_setup = "PDH/PDL"
             mis_score += 18.0
         elif vwap_dist_pct is not None:
             abs_vwap = abs(vwap_dist_pct)
             if abs_vwap <= 0.45:
-                mis_setup = "Institutional VWAP Pullback"
-                mis_score += 18.0
-            elif abs_vwap >= 1.2:
-                mis_setup = "Exhaustion Reversal"
-                mis_score += 14.0
+                mis_setup = "VWAP Pullback"
+                mis_score += 17.0
             else:
-                mis_score += max(0.0, 12.0 - abs_vwap * 6.0)
+                mis_score += max(0.0, 12.0 - abs_vwap * 5.0)
 
-    if swing_score > mis_score and swing_score > 0:
+    if swing_allowed and swing_score > mis_score and swing_score > 0:
         return ("SWING", swing_setup, swing_score)
     return ("INTRADAY", mis_setup, mis_score)
 
@@ -167,26 +234,81 @@ def _resolve_blocker(
     is_trading_day: bool,
     now_t: time,
     bars_1m: int,
+    ltp: float,
+    stats: DailyStockStats,
     likely_trade_type: TradeTypeStr,
+    likely_setup: str,
     gap_pct: float,
     rvol: float,
-    nifty_bullish: bool,
     vwap_dist_pct: float | None,
+    regime: RegimeAssessment,
+    risk_cfg: RiskConfig,
 ) -> str:
     """Return the single clearest reason a developing candidate has not triggered yet."""
     if not is_trading_day:
         return "Market closed"
+    if regime.regime == 4:
+        return "Regime 4: Cash Preservation"
     if bars_1m < MIN_BARS_REQUIRED:
         return f"Warming up ({bars_1m}/{MIN_BARS_REQUIRED} bars)"
+    if likely_trade_type == "SWING" and "SWING" not in regime.allowed_modes:
+        return f"Swing blocked (Regime {regime.regime})"
     if not _is_window_open_for(now_t, likely_trade_type, gap_pct):
         return _next_window_hint(now_t, likely_trade_type)
-    if likely_trade_type == "SWING" and not nifty_bullish:
-        return "Nifty below 20/50 EMA"
-    if likely_trade_type == "INTRADAY" and rvol < 2.0:
-        return f"RVOL {rvol:.2f}x / 2.0x"
+    if (
+        likely_trade_type == "SWING"
+        and risk_cfg.account_tier == "PHASE_1"
+        and ltp > risk_cfg.cnc_max_price
+    ):
+        return f"Above Phase-1 CNC cap (₹{risk_cfg.cnc_max_price:.0f})"
+    if likely_trade_type == "INTRADAY":
+        if stats.is_wide_cpr and likely_setup in ("Narrow CPR Breakout", "ORB"):
+            return "Wide CPR (>0.50%): chop risk"
+        req_rvol = 2.0 if likely_setup == "ORB" else 1.5
+        if rvol < req_rvol:
+            return f"RVOL {rvol:.2f}x / {req_rvol:.1f}x"
     if vwap_dist_pct is not None and abs(vwap_dist_pct) > 0.35:
         return f"VWAP dist {vwap_dist_pct:+.2f}%"
     return "Awaiting 1m trigger bar"
+
+
+def _evaluate_radar_regime(upstox_feed: Any) -> tuple[RegimeAssessment, bool, bool]:
+    """Compute current MarketRegimeAssessment and Nifty 20/50 EMA flags from feed cache."""
+    if upstox_feed is None:
+        regime = evaluate_market_regime(
+            nifty_close=0.0, nifty_ema_20=0.0, nifty_ema_50=0.0, nifty_ema_200=0.0
+        )
+        return regime, False, False
+
+    nifty_close, ema_20, ema_50, ema_200 = (
+        upstox_feed.get_nifty_ema_levels()
+        if hasattr(upstox_feed, "get_nifty_ema_levels")
+        else (0.0, 0.0, 0.0, 0.0)
+    )
+    india_vix = (
+        upstox_feed.get_india_vix() if hasattr(upstox_feed, "get_india_vix") else None
+    )
+    daily_map = (
+        upstox_feed.get_daily_candles_map()
+        if hasattr(upstox_feed, "get_daily_candles_map")
+        else {}
+    )
+    breadth_50, breadth_200 = compute_smoothed_breadth(daily_map)
+    regime = evaluate_market_regime(
+        nifty_close=float(nifty_close),
+        nifty_ema_20=float(ema_20),
+        nifty_ema_50=float(ema_50),
+        nifty_ema_200=float(ema_200),
+        india_vix=india_vix,
+        breadth_50dma_pct=breadth_50,
+        breadth_200dma_pct=breadth_200,
+    )
+    nifty_20, nifty_50 = (
+        upstox_feed.get_nifty_regime()
+        if hasattr(upstox_feed, "get_nifty_regime")
+        else (bool(ema_20 > 0 and nifty_close > ema_20), bool(ema_50 > 0 and nifty_close > ema_50))
+    )
+    return regime, bool(nifty_20), bool(nifty_50)
 
 
 def build_radar_snapshot(
@@ -207,10 +329,7 @@ def build_radar_snapshot(
         now_t, is_trading_day=is_trading, holiday_reason=holiday_reason
     )
 
-    nifty_20, nifty_50 = (
-        upstox_feed.get_nifty_regime() if upstox_feed is not None else (False, False)
-    )
-    nifty_bullish = bool(nifty_20 and nifty_50)
+    regime, nifty_20, nifty_50 = _evaluate_radar_regime(upstox_feed)
 
     screened_map: dict[str, str] = {}
     if scheduler is not None:
@@ -246,7 +365,10 @@ def build_radar_snapshot(
 
         if not (risk_cfg.min_price <= ltp <= risk_cfg.max_price):
             continue
-        if stats.avg_daily_volume_20 > 0 and stats.avg_daily_volume_20 < risk_cfg.min_avg_volume:
+        if (
+            stats.avg_daily_volume_20 > 0
+            and stats.avg_daily_volume_20 < risk_cfg.min_avg_volume
+        ):
             continue
         if stats.adr_pct < 1.0 or stats.adr_pct > 8.0:
             continue
@@ -265,7 +387,7 @@ def build_radar_snapshot(
             rvol=rvol,
             gap_pct=gap_pct,
             vwap_dist_pct=vwap_dist_pct,
-            nifty_bullish=nifty_bullish,
+            regime=regime,
         )
         if base_score <= 0:
             continue
@@ -276,11 +398,15 @@ def build_radar_snapshot(
             is_trading_day=is_trading,
             now_t=now_t,
             bars_1m=bars_1m,
+            ltp=ltp,
+            stats=stats,
             likely_trade_type=likely_type,
+            likely_setup=likely_setup,
             gap_pct=gap_pct,
             rvol=rvol,
-            nifty_bullish=nifty_bullish,
             vwap_dist_pct=vwap_dist_pct,
+            regime=regime,
+            risk_cfg=risk_cfg,
         )
 
         candidates.append(
@@ -317,12 +443,17 @@ def build_radar_snapshot(
         window_code=window_code,
         window_label=window_label,
         next_window_label=next_window_label,
-        nifty_above_20_ema=bool(nifty_20),
-        nifty_above_50_ema=bool(nifty_50),
+        nifty_above_20_ema=nifty_20,
+        nifty_above_50_ema=nifty_50,
         screened_count=len(screened_map),
         warmed_up_count=warmed_up_count,
         screened_symbols=sorted(set(screened_map.values())),
-        candidates=candidates[:max(1, max_candidates)],
+        candidates=candidates[: max(1, max_candidates)],
         recent_rejections=rejections,
+        account_tier=risk_cfg.account_tier,
+        market_regime=regime.regime,
+        regime_label=regime.label,
+        size_throttle=regime.size_throttle,
+        india_vix=regime.india_vix,
         timestamp_ist=now_dt.isoformat(),
     )
