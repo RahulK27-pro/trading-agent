@@ -197,12 +197,15 @@ export interface BackendHealth {
   scheduler_running?: boolean;
   groww_authenticated?: boolean;
   active_watchlist_count?: number;
+  screened_keys_count?: number;
   daily_realized_pnl?: number;
   consecutive_losses?: number;
   peak_equity?: number;
   timestamp_ist?: string;
   error?: string;
 }
+
+export type HealthResponse = BackendHealth;
 
 export interface ProposalActionResponse {
   proposal_id: string;

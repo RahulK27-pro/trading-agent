@@ -17,7 +17,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from supabase import Client
 
-from app.broker import GrowwExecutor, UpstoxFeedManager
+from app.broker import GrowwExecutor, UpstoxFeedManager, seed_nifty200_watchlist
 from app.config import Settings, get_settings
 from app.db import get_supabase, now_ist, now_utc, set_supabase_client
 from app.engine import MultiAgentPipeline, QuantScanner
@@ -483,6 +483,17 @@ def create_app(
             if scheduler is not None
             else 0
         )
+        raw_screened_count = (
+            getattr(scheduler, "screened_keys_count", 0)
+            if scheduler is not None
+            else 0
+        )
+        screened_keys_count = (
+            int(raw_screened_count)
+            if isinstance(raw_screened_count, int)
+            and not isinstance(raw_screened_count, bool)
+            else 0
+        )
 
         trading_mode: TradingModeStr = "ACTIVE"
         daily_realized_pnl = 0.0
@@ -505,6 +516,7 @@ def create_app(
             scheduler_running=scheduler_running,
             groww_authenticated=groww_auth,
             active_watchlist_count=watchlist_count,
+            screened_keys_count=screened_keys_count,
             daily_realized_pnl=daily_realized_pnl,
             consecutive_losses=consecutive_losses,
             peak_equity=peak_equity,
@@ -596,6 +608,74 @@ def create_app(
             decided_via=decided_via,
             reason=reason,
         )
+
+    @fastapi_app.post(
+        "/api/watchlist/sync-nifty200",
+        dependencies=[Depends(verify_bearer_token)],
+    )
+    async def sync_nifty200_watchlist(request: Request) -> dict[str, Any]:
+        sb: Client | None = getattr(request.app.state, "supabase", None)
+        scanner: QuantScanner | None = getattr(request.app.state, "scanner", None)
+        if sb is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Supabase client not initialized",
+            )
+        try:
+            result = await seed_nifty200_watchlist(supabase_client=sb)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Nifty 200 watchlist sync failed: {exc}",
+            ) from exc
+
+        if scanner is not None and hasattr(scanner, "refresh_watchlist_cache"):
+            maybe_coro = scanner.refresh_watchlist_cache()
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+
+        if isinstance(result, dict):
+            return {"status": "ok", **result}
+        if hasattr(result, "model_dump"):
+            return {"status": "ok", **result.model_dump()}
+        return {"status": "ok", "result": result}
+
+    @fastapi_app.post(
+        "/api/screener/refresh",
+        dependencies=[Depends(verify_bearer_token)],
+    )
+    async def refresh_screener(request: Request) -> dict[str, Any]:
+        scheduler: MarketScheduler | None = getattr(request.app.state, "scheduler", None)
+        upstox_feed: UpstoxFeedManager | None = getattr(
+            request.app.state, "upstox_feed", None
+        )
+        if scheduler is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="MarketScheduler not initialized",
+            )
+        try:
+            summary = await scheduler.run_two_stage_screener()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Two-stage screener refresh failed: {exc}",
+            ) from exc
+
+        feed_refreshed = False
+        if (
+            scheduler.market_session_active
+            and scheduler._screened_symbol_map
+            and upstox_feed is not None
+        ):
+            await upstox_feed.start(list(scheduler._screened_symbol_map.keys()))
+            feed_refreshed = True
+
+        return {
+            "status": "ok",
+            "feed_refreshed": feed_refreshed,
+            **(summary if isinstance(summary, dict) else {"summary": summary}),
+        }
 
     return fastapi_app
 

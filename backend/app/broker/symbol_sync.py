@@ -23,10 +23,83 @@ UPSTOX_INSTRUMENTS_URL = (
 GROWW_INSTRUMENTS_URL = (
     "https://growwapi-assets.groww.in/instruments/instrument.csv"
 )
+NIFTY_200_CSV_URL = (
+    "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv"
+)
+NIFTY_200_FALLBACK_URL = (
+    "https://nsearchives.nseindia.com/content/indices/ind_nifty200list.csv"
+)
 
+_NIFTY_CSV_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/csv,application/csv,text/plain,*/*",
+}
 
 _SUSPENDED_STATUSES = {"SUSPENDED", "INACTIVE", "DELISTED", "DISABLED"}
 _SURVEILLANCE_SERIES = {"BE", "BZ", "SM", "ST"}
+
+
+async def _download_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    retries: int = 3,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """Download ``url`` with exponential backoff on transient ``httpx.HTTPError``."""
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            resp = (
+                await client.get(url, headers=headers)
+                if headers is not None
+                else await client.get(url)
+            )
+            resp.raise_for_status()
+            return resp
+        except httpx.HTTPError:
+            if attempt + 1 >= attempts:
+                raise
+            delay = float(attempt + 1)
+            await asyncio.sleep(delay)
+    raise RuntimeError(f"Unreachable retry state downloading {url}")
+
+
+def _parse_nifty200_csv(csv_text: str) -> list[dict[str, str]]:
+    """Parse Nifty 200 constituent CSV into ``symbol``, ``company_name``, and ``isin`` dicts."""
+    cleaned = csv_text.lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(cleaned))
+    constituents: list[dict[str, str]] = []
+    seen_isins: set[str] = set()
+
+    for raw_row in reader:
+        norm = {
+            str(k).strip().lower(): str(v or "").strip()
+            for k, v in raw_row.items()
+            if k is not None
+        }
+        symbol = (norm.get("symbol") or "").upper()
+        company_name = norm.get("company name") or norm.get("company_name") or ""
+        series = (norm.get("series") or "").upper()
+        isin = (norm.get("isin code") or norm.get("isin") or "").upper()
+
+        if not symbol or series not in ("EQ", "") or not isin.startswith("INE"):
+            continue
+        if isin in seen_isins:
+            continue
+        seen_isins.add(isin)
+        constituents.append(
+            {
+                "symbol": symbol,
+                "company_name": company_name,
+                "isin": isin,
+            }
+        )
+
+    return constituents
 
 
 def _parse_upstox_instruments(raw_bytes: bytes) -> dict[str, str]:
@@ -168,13 +241,12 @@ async def sync_watchlist_symbols(
         else httpx.AsyncClient(timeout=60.0, follow_redirects=True)
     )
 
+    retries = 3 if owns_client else 1
     try:
         upstox_resp, groww_resp = await asyncio.gather(
-            client.get(UPSTOX_INSTRUMENTS_URL),
-            client.get(GROWW_INSTRUMENTS_URL),
+            _download_with_retry(client, UPSTOX_INSTRUMENTS_URL, retries=retries),
+            _download_with_retry(client, GROWW_INSTRUMENTS_URL, retries=retries),
         )
-        upstox_resp.raise_for_status()
-        groww_resp.raise_for_status()
     finally:
         if owns_client:
             await client.aclose()
@@ -257,4 +329,160 @@ async def sync_watchlist_symbols(
         "updated": updated,
     }
     logger.info("Watchlist symbol sync complete: %s", counts)
+    return counts
+
+
+async def _fetch_nifty200_constituents(
+    client: httpx.AsyncClient, *, retries: int
+) -> list[dict[str, str]]:
+    """Fetch and parse Nifty 200 constituent CSV using primary then fallback NSE URLs."""
+    last_exc: httpx.HTTPError | None = None
+    for url in (NIFTY_200_CSV_URL, NIFTY_200_FALLBACK_URL):
+        try:
+            resp = await _download_with_retry(
+                client, url, retries=retries, headers=_NIFTY_CSV_HEADERS
+            )
+            constituents = _parse_nifty200_csv(resp.text)
+            if constituents:
+                return constituents
+            logger.warning("Nifty 200 CSV from %s parsed 0 EQ constituents.", url)
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            logger.warning("Failed downloading Nifty 200 CSV from %s: %s", url, exc)
+
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+async def seed_nifty200_watchlist(
+    supabase_client: Client | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    *,
+    preserve_existing_active: bool = True,
+) -> dict[str, int]:
+    """Download Nifty 200 constituents and broker masters, then bulk-upsert ``watchlist``."""
+    sb = supabase_client if supabase_client is not None else get_supabase()
+    owns_client = http_client is None
+    client = (
+        http_client
+        if http_client is not None
+        else httpx.AsyncClient(timeout=60.0, follow_redirects=True)
+    )
+    retries = 3 if owns_client else 1
+
+    try:
+        constituents, upstox_resp, groww_resp = await asyncio.gather(
+            _fetch_nifty200_constituents(client, retries=retries),
+            _download_with_retry(client, UPSTOX_INSTRUMENTS_URL, retries=retries),
+            _download_with_retry(client, GROWW_INSTRUMENTS_URL, retries=retries),
+        )
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    upstox_map, upstox_meta_map = _parse_upstox_instruments_with_meta(
+        upstox_resp.content
+    )
+    groww_map, groww_meta_map = _parse_groww_instruments_with_meta(groww_resp.text)
+
+    existing_by_isin: dict[str, dict[str, Any]] = {}
+    if preserve_existing_active:
+        existing_resp = await asyncio.to_thread(
+            lambda: sb.table("watchlist")
+            .select(
+                "isin, is_active, is_frozen, freeze_reason, is_asm_gsm, upstox_key, groww_symbol"
+            )
+            .execute()
+        )
+        for existing_row in existing_resp.data or []:
+            ex_isin = str(existing_row.get("isin") or "").strip().upper()
+            if ex_isin:
+                existing_by_isin[ex_isin] = existing_row
+
+    matched_upstox = 0
+    matched_groww = 0
+    upsert_rows: list[dict[str, Any]] = []
+
+    for item in constituents:
+        isin = item["isin"]
+        symbol = item["symbol"]
+        company_name = item["company_name"]
+
+        upstox_key = upstox_map.get(isin)
+        groww_symbol = groww_map.get(isin)
+        if upstox_key:
+            matched_upstox += 1
+        if groww_symbol:
+            matched_groww += 1
+
+        existing = existing_by_isin.get(isin, {})
+        row_ctx = {
+            "symbol": symbol,
+            "upstox_key": existing.get("upstox_key"),
+            "groww_symbol": existing.get("groww_symbol"),
+        }
+        freeze_reason, is_asm_gsm = _detect_corporate_action_hint(
+            row=row_ctx,
+            upstox_key=upstox_key,
+            groww_symbol=groww_symbol,
+            upstox_meta=upstox_meta_map.get(isin, {}),
+            groww_meta=groww_meta_map.get(isin, {}),
+        )
+
+        is_active = (
+            bool(existing.get("is_active", True))
+            if (preserve_existing_active and isin in existing_by_isin)
+            else True
+        )
+        is_frozen = bool(existing.get("is_frozen", False))
+        resolved_freeze_reason = existing.get("freeze_reason")
+        row_is_asm_gsm = bool(existing.get("is_asm_gsm", False))
+
+        if freeze_reason:
+            logger.warning(
+                "Corporate action / surveillance hint during seed for %s (%s): %s",
+                symbol,
+                isin,
+                freeze_reason,
+            )
+            if not is_frozen:
+                is_frozen = True
+                resolved_freeze_reason = freeze_reason
+            if is_asm_gsm:
+                row_is_asm_gsm = True
+
+        upsert_rows.append(
+            {
+                "symbol": symbol,
+                "company_name": company_name or symbol,
+                "isin": isin,
+                "upstox_key": upstox_key,
+                "groww_symbol": groww_symbol,
+                "exchange": "NSE",
+                "is_active": is_active,
+                "is_nifty_200": True,
+                "is_frozen": is_frozen,
+                "freeze_reason": resolved_freeze_reason,
+                "is_asm_gsm": row_is_asm_gsm,
+            }
+        )
+
+    upserted = 0
+    for idx in range(0, len(upsert_rows), 100):
+        chunk = upsert_rows[idx : idx + 100]
+        await asyncio.to_thread(
+            lambda c=chunk: sb.table("watchlist")
+            .upsert(c, on_conflict="isin")
+            .execute()
+        )
+        upserted += len(chunk)
+
+    counts = {
+        "constituents": len(constituents),
+        "matched_upstox": matched_upstox,
+        "matched_groww": matched_groww,
+        "upserted": upserted,
+    }
+    logger.info("Nifty 200 watchlist seed complete: %s", counts)
     return counts

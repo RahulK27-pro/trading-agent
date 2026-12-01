@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import math
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -98,6 +100,33 @@ def _extract_vtt(market_ff: dict[str, Any]) -> int:
                 except (TypeError, ValueError):
                     pass
     return 0
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """Safely coerce a numeric payload field to float."""
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+async def _get_with_transport_retry(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str]
+) -> httpx.Response:
+    """Execute GET with one 0.5s retry on transient ``httpx.TransportError``."""
+    for attempt in range(2):
+        try:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            return resp
+        except httpx.TransportError:
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            raise
+    raise RuntimeError(f"Unreachable retry state for {url}")
 
 
 def _parse_raw_candles(raw_candles: list[list[Any]]) -> list[Candle]:
@@ -591,6 +620,7 @@ class UpstoxFeedManager:
         upstox_key: str,
         interval: Literal["1minute", "5minute", "15minute", "day"] = "5minute",
         count: int = 30,
+        client: httpx.AsyncClient | None = None,
     ) -> list[Candle]:
         """Fetch historical OHLCV candles from Upstox v3 REST API, sorted ascending."""
         if count <= 0:
@@ -604,6 +634,25 @@ class UpstoxFeedManager:
             )
             return []
 
+        if client is not None:
+            return await self._fetch_historical_candles_with_client(
+                client, token, upstox_key, interval, count
+            )
+
+        async with httpx.AsyncClient(timeout=20.0) as local_client:
+            return await self._fetch_historical_candles_with_client(
+                local_client, token, upstox_key, interval, count
+            )
+
+    async def _fetch_historical_candles_with_client(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        upstox_key: str,
+        interval: Literal["1minute", "5minute", "15minute", "day"],
+        count: int,
+    ) -> list[Candle]:
+        """Fetch historical candles using the supplied ``httpx.AsyncClient``."""
         unit, num = _INTERVAL_MAP[interval]
         encoded_key = quote(upstox_key, safe="")
         headers = {
@@ -613,47 +662,46 @@ class UpstoxFeedManager:
 
         candles_by_ts: dict[datetime, Candle] = {}
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            if interval != "day":
-                intraday_url = (
-                    f"{UPSTOX_API_BASE}/v3/historical-candle/intraday/"
-                    f"{encoded_key}/{unit}/{num}"
+        if interval != "day":
+            intraday_url = (
+                f"{UPSTOX_API_BASE}/v3/historical-candle/intraday/"
+                f"{encoded_key}/{unit}/{num}"
+            )
+            try:
+                resp = await _get_with_transport_retry(client, intraday_url, headers)
+                raw = (resp.json().get("data") or {}).get("candles") or []
+                for c in _parse_raw_candles(raw):
+                    candles_by_ts[c.timestamp] = c
+            except Exception as exc:
+                logger.debug(
+                    "Intraday historical fetch failed for %s (%s): %s",
+                    upstox_key,
+                    interval,
+                    exc,
                 )
-                try:
-                    resp = await client.get(intraday_url, headers=headers)
-                    resp.raise_for_status()
-                    raw = (resp.json().get("data") or {}).get("candles") or []
-                    for c in _parse_raw_candles(raw):
-                        candles_by_ts[c.timestamp] = c
-                except Exception as exc:
-                    logger.debug(
-                        "Intraday historical fetch failed for %s (%s): %s",
-                        upstox_key,
-                        interval,
-                        exc,
-                    )
 
-            if interval == "day" or len(candles_by_ts) < count:
-                to_date = now_ist().date()
-                lookback_days = max(60, count * 2) if interval == "day" else max(7, count // 15)
-                from_date = to_date - timedelta(days=lookback_days)
-                hist_url = (
-                    f"{UPSTOX_API_BASE}/v3/historical-candle/"
-                    f"{encoded_key}/{unit}/{num}/{to_date.isoformat()}/{from_date.isoformat()}"
+        if interval == "day" or len(candles_by_ts) < count:
+            to_date = now_ist().date()
+            lookback_days = (
+                max(60, count * 2) if interval == "day" else max(7, count // 15)
+            )
+            from_date = to_date - timedelta(days=lookback_days)
+            hist_url = (
+                f"{UPSTOX_API_BASE}/v3/historical-candle/"
+                f"{encoded_key}/{unit}/{num}/{to_date.isoformat()}/{from_date.isoformat()}"
+            )
+            try:
+                resp = await _get_with_transport_retry(client, hist_url, headers)
+                raw = (resp.json().get("data") or {}).get("candles") or []
+                for c in _parse_raw_candles(raw):
+                    candles_by_ts.setdefault(c.timestamp, c)
+            except Exception as exc:
+                logger.warning(
+                    "Historical candle fetch failed for %s (%s): %s",
+                    upstox_key,
+                    interval,
+                    exc,
                 )
-                try:
-                    resp = await client.get(hist_url, headers=headers)
-                    resp.raise_for_status()
-                    raw = (resp.json().get("data") or {}).get("candles") or []
-                    for c in _parse_raw_candles(raw):
-                        candles_by_ts.setdefault(c.timestamp, c)
-                except Exception as exc:
-                    logger.warning(
-                        "Historical candle fetch failed for %s (%s): %s",
-                        upstox_key,
-                        interval,
-                        exc,
-                    )
 
         ordered = sorted(candles_by_ts.values(), key=lambda c: c.timestamp)
         return ordered[-count:]
@@ -798,46 +846,264 @@ class UpstoxFeedManager:
 
         semaphore = asyncio.Semaphore(5)
         refreshed: dict[str, DailyStockStats] = {}
-
-        async def _load_one(key: str, symbol: str) -> None:
-            async with semaphore:
-                try:
-                    candles = await self.fetch_historical_candles(
-                        key, interval="day", count=250
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed fetching daily candles for %s (%s): %s",
-                        symbol,
-                        key,
-                        exc,
-                    )
-                    return
-
-                if not candles:
-                    logger.debug("No daily candles returned for %s (%s).", symbol, key)
-                    return
-
-                ordered = sorted(candles, key=lambda c: c.timestamp)
-                self._daily_candles[key] = ordered
-                stats = self._build_daily_stats(
-                    symbol=symbol,
-                    upstox_key=key,
-                    candles=ordered,
-                    live_ltp=self._latest_ltp.get(key),
-                )
-                self._daily_stats[key] = stats
-                refreshed[key] = stats
-
-                if key == NIFTY_50_KEY:
-                    self._nifty_ema_50 = _compute_ema(
-                        [float(c.close) for c in ordered], 50
-                    )
-
-        await asyncio.gather(
-            *(_load_one(key, symbol) for key, symbol in targets.items())
+        accepts_client = (
+            "client" in inspect.signature(self.fetch_historical_candles).parameters
         )
+
+        async with httpx.AsyncClient(timeout=20.0) as shared_client:
+
+            async def _load_one(key: str, symbol: str) -> None:
+                async with semaphore:
+                    candles: list[Candle] = []
+                    for attempt in range(2):
+                        try:
+                            if accepts_client:
+                                candles = await self.fetch_historical_candles(
+                                    key,
+                                    interval="day",
+                                    count=250,
+                                    client=shared_client,
+                                )
+                            else:
+                                candles = await self.fetch_historical_candles(
+                                    key,
+                                    interval="day",
+                                    count=250,
+                                )
+                            break
+                        except httpx.TransportError as exc:
+                            if attempt == 0:
+                                await asyncio.sleep(0.5)
+                                continue
+                            logger.warning(
+                                "Failed fetching daily candles for %s (%s) after retry: %s",
+                                symbol,
+                                key,
+                                exc,
+                            )
+                            return
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed fetching daily candles for %s (%s): %s",
+                                symbol,
+                                key,
+                                exc,
+                            )
+                            return
+
+                    if not candles:
+                        logger.debug("No daily candles returned for %s (%s).", symbol, key)
+                        return
+
+                    ordered = sorted(candles, key=lambda c: c.timestamp)
+                    self._daily_candles[key] = ordered
+                    stats = self._build_daily_stats(
+                        symbol=symbol,
+                        upstox_key=key,
+                        candles=ordered,
+                        live_ltp=self._latest_ltp.get(key),
+                    )
+                    self._daily_stats[key] = stats
+                    refreshed[key] = stats
+
+                    if key == NIFTY_50_KEY:
+                        self._nifty_ema_50 = _compute_ema(
+                            [float(c.close) for c in ordered], 50
+                        )
+
+            await asyncio.gather(
+                *(_load_one(key, symbol) for key, symbol in targets.items())
+            )
         return refreshed
+
+    async def fetch_batch_quotes(
+        self,
+        instrument_keys: list[str],
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch Upstox v2 full market quotes in chunks, keyed by normalized ``instrument_token``."""
+        keys = list(dict.fromkeys(k.strip() for k in instrument_keys if k and k.strip()))
+        if not keys:
+            return {}
+
+        token = str(getattr(self.settings, "upstox_analytics_token", "") or "").strip()
+        if not token:
+            logger.warning("Upstox analytics token missing; skipping batch quote fetch.")
+            return {}
+
+        chunk_size = max(
+            1,
+            min(500, int(getattr(self.settings, "screener_quote_chunk_size", 100) or 100)),
+        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        quotes: dict[str, dict[str, Any]] = {}
+
+        async def _fetch_with(http_client: httpx.AsyncClient) -> None:
+            for idx in range(0, len(keys), chunk_size):
+                chunk = keys[idx : idx + chunk_size]
+                payload: dict[str, Any] | None = None
+                for attempt in range(2):
+                    try:
+                        resp = await http_client.get(
+                            f"{UPSTOX_API_BASE}/v2/market-quote/quotes",
+                            params={"instrument_key": ",".join(chunk)},
+                            headers=headers,
+                        )
+                        resp.raise_for_status()
+                        payload = resp.json()
+                        break
+                    except httpx.TransportError as exc:
+                        if attempt == 0:
+                            await asyncio.sleep(0.5)
+                            continue
+                        logger.warning(
+                            "Batch quote fetch failed for chunk %d-%d: %r",
+                            idx,
+                            idx + len(chunk),
+                            exc,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Batch quote fetch failed for chunk %d-%d: %r",
+                            idx,
+                            idx + len(chunk),
+                            exc,
+                        )
+                        break
+
+                if not isinstance(payload, dict):
+                    continue
+
+                data = payload.get("data") or {}
+                if not isinstance(data, dict):
+                    continue
+                for raw_key, entry in data.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    norm_key = str(entry.get("instrument_token") or raw_key).strip()
+                    if norm_key:
+                        quotes[norm_key] = entry
+
+        if client is not None:
+            await _fetch_with(client)
+        else:
+            async with httpx.AsyncClient(timeout=20.0) as local_client:
+                await _fetch_with(local_client)
+
+        return quotes
+
+    async def screen_stocks_in_play(
+        self,
+        watchlist_rows: list[dict[str, Any]],
+        max_candidates: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Stage 1 screener ranking Nifty 200 eligible stocks by gap, range, and turnover."""
+        default_cap = int(getattr(self.settings, "screener_max_active_keys", 80) or 80)
+        cap = int(max_candidates if max_candidates is not None else default_cap)
+        if cap <= 0:
+            return []
+
+        eligible: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for row in watchlist_rows:
+            if not bool(row.get("is_active", False)):
+                continue
+            if bool(row.get("is_frozen", False)) or bool(row.get("is_asm_gsm", False)):
+                continue
+            if not bool(row.get("is_nifty_200", False)):
+                continue
+            upstox_key = str(row.get("upstox_key") or "").strip()
+            if not upstox_key or upstox_key in seen_keys:
+                continue
+            seen_keys.add(upstox_key)
+            eligible.append(row)
+
+        if not eligible:
+            return []
+
+        quotes = await self.fetch_batch_quotes(
+            [str(row["upstox_key"]).strip() for row in eligible]
+        )
+        if not quotes:
+            return [
+                {
+                    "symbol": str(row.get("symbol") or row.get("upstox_key") or "").strip(),
+                    "upstox_key": str(row.get("upstox_key") or "").strip(),
+                    "ltp": 0.0,
+                    "gap_pct": 0.0,
+                    "intraday_range_pct": 0.0,
+                    "volume": 0,
+                    "score": 0.0,
+                    "fallback": True,
+                }
+                for row in eligible[:cap]
+            ]
+
+        min_price = float(getattr(self.settings, "min_stock_price", 100.0) or 100.0)
+        max_price = float(getattr(self.settings, "max_stock_price", 1850.0) or 1850.0)
+
+        scored: list[dict[str, Any]] = []
+        for row in eligible:
+            upstox_key = str(row["upstox_key"]).strip()
+            entry = quotes.get(upstox_key)
+            if not entry:
+                continue
+
+            ltp = _to_float(entry.get("last_price") or entry.get("ltp"))
+            if ltp <= 0 or not (min_price <= ltp <= max_price):
+                continue
+
+            ohlc = entry.get("ohlc")
+            ohlc_dict = ohlc if isinstance(ohlc, dict) else {}
+            open_price = _to_float(ohlc_dict.get("open") or entry.get("open"))
+            high_price = _to_float(ohlc_dict.get("high") or entry.get("high"))
+            low_price = _to_float(ohlc_dict.get("low") or entry.get("low"))
+            net_change = _to_float(entry.get("net_change"))
+
+            prev_close = _to_float(entry.get("prev_close"))
+            if prev_close <= 0 and "net_change" in entry and (ltp - net_change) > 0:
+                prev_close = ltp - net_change
+            if prev_close <= 0:
+                prev_close = _to_float(ohlc_dict.get("close"))
+
+            if open_price > 0 and prev_close > 0:
+                gap_pct = (open_price - prev_close) / prev_close * 100.0
+            elif prev_close > 0:
+                gap_pct = net_change / prev_close * 100.0
+            else:
+                gap_pct = 0.0
+
+            if high_price >= low_price and (high_price > 0 or low_price > 0):
+                intraday_range_pct = (high_price - low_price) / ltp * 100.0
+            else:
+                intraday_range_pct = 0.0
+
+            volume = max(0, int(_to_float(entry.get("volume"))))
+            turnover = ltp * volume
+            score = (
+                abs(gap_pct) * 2.0
+                + intraday_range_pct * 1.5
+                + math.log10(max(turnover, 1.0))
+            )
+
+            scored.append(
+                {
+                    "symbol": str(row.get("symbol") or upstox_key).strip(),
+                    "upstox_key": upstox_key,
+                    "ltp": round(ltp, 2),
+                    "gap_pct": round(gap_pct, 4),
+                    "intraday_range_pct": round(intraday_range_pct, 4),
+                    "volume": volume,
+                    "score": round(score, 4),
+                    "fallback": False,
+                }
+            )
+
+        scored.sort(key=lambda item: item["score"], reverse=True)
+        return scored[:cap]
 
     def get_nifty_regime(self) -> tuple[bool, bool]:
         """Return ``(nifty_above_20_ema, nifty_above_50_ema)``; fail-safe ``(False, False)``."""

@@ -15,6 +15,7 @@ from app.broker import (
     GrowwExecutor,
     UpstoxFeedManager,
     is_nse_trading_day,
+    seed_nifty200_watchlist,
     sync_watchlist_symbols,
 )
 from app.db import IST, get_supabase, now_ist, now_utc
@@ -70,6 +71,7 @@ class MarketScheduler:
         self._scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
         self._market_session_active: bool = False
         self._recovery_task: asyncio.Task[None] | None = None
+        self._screened_symbol_map: dict[str, str] = {}
 
     @property
     def is_running(self) -> bool:
@@ -80,6 +82,11 @@ class MarketScheduler:
     def market_session_active(self) -> bool:
         """Whether the intraday market session feed is currently active."""
         return self._market_session_active
+
+    @property
+    def screened_keys_count(self) -> int:
+        """Number of screened active instrument keys selected for the session."""
+        return len(self._screened_symbol_map)
 
     def _get_supabase(self) -> Client:
         return self._supabase if self._supabase is not None else get_supabase()
@@ -129,6 +136,93 @@ class MarketScheduler:
             logger.warning("Failed to count active watchlist rows: %s", exc)
             return 0
 
+    async def run_two_stage_screener(self) -> dict[str, Any]:
+        """Run Stage 1 pre-market in-play screen and Stage 2 historical Rulebook pruning."""
+        sb = self._get_supabase()
+        wl_res = await asyncio.to_thread(
+            lambda: sb.table("watchlist")
+            .select("*")
+            .eq("is_active", True)
+            .execute()
+        )
+        rows = [r for r in (wl_res.data or []) if isinstance(r, dict)]
+
+        screener_enabled = bool(getattr(self.settings, "screener_enabled", True))
+        max_active_keys = max(
+            1, int(getattr(self.settings, "screener_max_active_keys", 80))
+        )
+        min_avg_daily_volume = int(
+            getattr(self.settings, "min_avg_daily_volume", 500_000)
+        )
+        min_stock_price = float(getattr(self.settings, "min_stock_price", 100.0))
+        max_stock_price = float(getattr(self.settings, "max_stock_price", 1850.0))
+
+        if screener_enabled:
+            stage1 = await self._upstox_feed.screen_stocks_in_play(
+                rows,
+                max_candidates=max_active_keys * 2,
+            )
+        else:
+            stage1 = [
+                row
+                for row in rows
+                if row.get("upstox_key")
+                and row.get("symbol")
+                and row.get("is_active", True)
+                and not row.get("is_frozen", False)
+                and not row.get("is_asm_gsm", False)
+                and row.get("is_nifty_200", True)
+            ][:max_active_keys]
+
+        stage1_map: dict[str, str] = {}
+        stage1_scores: dict[str, float] = {}
+        for item in stage1 or []:
+            if not isinstance(item, dict) or not item.get("upstox_key"):
+                continue
+            key = str(item["upstox_key"]).strip()
+            sym = str(item.get("symbol") or "").strip()
+            if not key or not sym:
+                continue
+            stage1_map[key] = sym
+            try:
+                stage1_scores[key] = float(item.get("score") or 0.0)
+            except (TypeError, ValueError):
+                stage1_scores[key] = 0.0
+
+        refreshed = (
+            await self._upstox_feed.refresh_daily_stats(stage1_map)
+            if stage1_map
+            else {}
+        ) or {}
+
+        survivors: list[tuple[float, str, str]] = []
+        for key, sym in stage1_map.items():
+            stats = refreshed.get(key)
+            adr_pct = 0.0
+            if stats is not None:
+                avg_vol = float(getattr(stats, "avg_daily_volume_20", 0) or 0)
+                if avg_vol > 0 and avg_vol < min_avg_daily_volume:
+                    continue
+                adr_pct = float(getattr(stats, "adr_pct", 0.0) or 0.0)
+                if adr_pct > 0 and (adr_pct < 1.0 or adr_pct > 8.0):
+                    continue
+                ltp = float(getattr(stats, "ltp", 0.0) or 0.0)
+                if ltp > 0 and not (min_stock_price <= ltp <= max_stock_price):
+                    continue
+            combined_rank = stage1_scores.get(key, 0.0) + adr_pct
+            survivors.append((combined_rank, key, sym))
+
+        survivors.sort(key=lambda item: item[0], reverse=True)
+        self._screened_symbol_map = {
+            key: sym for _, key, sym in survivors[:max_active_keys]
+        }
+        return {
+            "universe_count": len(rows),
+            "stage1_count": len(stage1_map),
+            "finalist_count": len(self._screened_symbol_map),
+            "top_symbols": list(self._screened_symbol_map.values())[:15],
+        }
+
     async def pre_market_prep(self) -> None:
         """08:45 IST job: holiday guard, daily reset, ISIN sync, daily stats, reconciliation, variance check."""
         today_ist = now_ist().date()
@@ -152,6 +246,19 @@ class MarketScheduler:
         state = await self._groww_exec.update_system_state(state_reset_updates)
 
         try:
+            active_count = await self.get_active_watchlist_count()
+            auto_seed = bool(getattr(self.settings, "auto_seed_nifty200_if_empty", True))
+            upstox_token = str(
+                getattr(self.settings, "upstox_analytics_token", "") or ""
+            ).strip()
+            if active_count == 0 and auto_seed and upstox_token:
+                sb = self._get_supabase()
+                seed_res = await seed_nifty200_watchlist(supabase_client=sb)
+                logger.info("Auto-seeded Nifty 200 watchlist: %s", seed_res)
+        except Exception as exc:
+            logger.exception("Pre-market Nifty 200 auto-seed failed: %s", exc)
+
+        try:
             sb = self._get_supabase()
             counts = await sync_watchlist_symbols(supabase_client=sb)
             logger.info("Pre-market symbol sync result: %s", counts)
@@ -165,22 +272,10 @@ class MarketScheduler:
             logger.exception("Pre-market Groww refresh failed: %s", exc)
 
         try:
-            sb = self._get_supabase()
-            wl_res = await asyncio.to_thread(
-                lambda: sb.table("watchlist")
-                .select("symbol, upstox_key")
-                .eq("is_active", True)
-                .execute()
-            )
-            symbols_by_key = {
-                str(r["upstox_key"]).strip(): str(r["symbol"]).strip()
-                for r in (wl_res.data or [])
-                if isinstance(r, dict) and r.get("upstox_key") and r.get("symbol")
-            }
-            refreshed = await self._upstox_feed.refresh_daily_stats(symbols_by_key)
-            logger.info("Pre-market daily stats cached for %d keys.", len(refreshed))
+            screener_summary = await self.run_two_stage_screener()
+            logger.info("Pre-market two-stage screener result: %s", screener_summary)
         except Exception as exc:
-            logger.exception("Pre-market daily stats refresh failed: %s", exc)
+            logger.exception("Pre-market two-stage screener failed: %s", exc)
 
         try:
             reconcile_res = await self._groww_exec.reconcile_with_groww()
@@ -212,6 +307,23 @@ class MarketScheduler:
         except Exception as exc:
             logger.exception("Pre-market equity variance check failed: %s", exc)
 
+    async def _fetch_active_unfrozen_keys(self) -> list[str]:
+        """Return ordered active, unfrozen ``upstox_key`` values from Supabase ``watchlist``."""
+        sb = self._get_supabase()
+        res = await asyncio.to_thread(
+            lambda: sb.table("watchlist")
+            .select("upstox_key, is_frozen")
+            .eq("is_active", True)
+            .execute()
+        )
+        return [
+            str(row["upstox_key"]).strip()
+            for row in (res.data or [])
+            if isinstance(row, dict)
+            and row.get("upstox_key")
+            and not row.get("is_frozen", False)
+        ]
+
     async def market_open(self) -> None:
         """09:15 IST job: subscribe Upstox WebSocket v3 if trading day and not PAUSED."""
         today_ist = now_ist().date()
@@ -229,24 +341,30 @@ class MarketScheduler:
             return
 
         logger.info("Starting market session (09:15 IST)...")
+        max_active_keys = max(
+            1, int(getattr(self.settings, "screener_max_active_keys", 80))
+        )
         keys: list[str] = []
-        try:
-            sb = self._get_supabase()
-            res = await asyncio.to_thread(
-                lambda: sb.table("watchlist")
-                .select("upstox_key, is_frozen")
-                .eq("is_active", True)
-                .execute()
-            )
-            keys = [
-                str(row["upstox_key"]).strip()
-                for row in (res.data or [])
-                if isinstance(row, dict)
-                and row.get("upstox_key")
-                and not row.get("is_frozen", False)
-            ]
-        except Exception as exc:
-            logger.exception("Failed to fetch watchlist upstox_keys at market open: %s", exc)
+        if self._screened_symbol_map:
+            screened_keys = list(self._screened_symbol_map.keys())[:max_active_keys]
+            try:
+                active_set = set(await self._fetch_active_unfrozen_keys())
+                keys = (
+                    [k for k in screened_keys if k in active_set]
+                    if active_set
+                    else screened_keys
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Watchlist active check failed at market open; using screened keys: %s",
+                    exc,
+                )
+                keys = screened_keys
+        else:
+            try:
+                keys = (await self._fetch_active_unfrozen_keys())[:max_active_keys]
+            except Exception as exc:
+                logger.exception("Failed to fetch watchlist upstox_keys at market open: %s", exc)
 
         await self._upstox_feed.start(keys)
         self._market_session_active = True

@@ -7,11 +7,14 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Download,
   Loader2,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   Trash2,
+  X,
 } from "lucide-react";
 import { formatIstDateTime, getErrorMessage } from "@/lib/format";
 import { getSupabaseClient } from "@/lib/supabase";
@@ -19,12 +22,59 @@ import type { WatchlistRow } from "@/lib/types";
 
 const ISIN_REGEX = /^[A-Z]{2}[A-Z0-9]{9}[0-9]$/;
 
+type WatchlistFilter =
+  | "ALL"
+  | "ACTIVE"
+  | "PAUSED"
+  | "PENDING_SYNC"
+  | "FROZEN_ASM";
+
+interface SyncNifty200Result {
+  constituents?: number;
+  upserted?: number;
+  matched_upstox?: number;
+  matched_groww?: number;
+  message?: string;
+}
+
+const FILTER_TABS: ReadonlyArray<{ key: WatchlistFilter; label: string }> = [
+  { key: "ALL", label: "All" },
+  { key: "ACTIVE", label: "Active" },
+  { key: "PAUSED", label: "Paused" },
+  { key: "PENDING_SYNC", label: "Pending Sync" },
+  { key: "FROZEN_ASM", label: "Frozen / ASM" },
+];
+
+function matchesWatchlistFilter(
+  row: WatchlistRow,
+  filter: WatchlistFilter
+): boolean {
+  switch (filter) {
+    case "ACTIVE":
+      return row.is_active;
+    case "PAUSED":
+      return !row.is_active;
+    case "PENDING_SYNC":
+      return !(row.upstox_key && row.groww_symbol);
+    case "FROZEN_ASM":
+      return Boolean(row.is_frozen || row.is_asm_gsm);
+    case "ALL":
+    default:
+      return true;
+  }
+}
+
 export default function WatchlistPage() {
   const supabase = useMemo(() => getSupabaseClient(), []);
 
   const [rows, setRows] = useState<WatchlistRow[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [syncingNifty200, setSyncingNifty200] = useState(false);
+  const [syncBanner, setSyncBanner] = useState<SyncNifty200Result | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeFilter, setActiveFilter] = useState<WatchlistFilter>("ALL");
 
   const [symbol, setSymbol] = useState("");
   const [isin, setIsin] = useState("");
@@ -197,7 +247,81 @@ export default function WatchlistPage() {
     }
   }
 
-  const activeCount = rows.filter((r) => r.is_active).length;
+  async function handleSyncNifty200() {
+    setSyncingNifty200(true);
+    setError(null);
+    setSyncBanner(null);
+
+    try {
+      const res = await fetch("/api/watchlist/sync-nifty200", {
+        method: "POST",
+      });
+      const payload = (await res.json().catch(() => ({}))) as SyncNifty200Result & {
+        detail?: string;
+        message?: string;
+      };
+
+      if (!res.ok) {
+        throw new Error(
+          payload.message ||
+            payload.detail ||
+            `Nifty 200 sync failed (HTTP ${res.status})`
+        );
+      }
+
+      setSyncBanner(payload);
+      await fetchWatchlist();
+    } catch (err) {
+      setError(getErrorMessage(err, "Failed to sync Nifty 200 watchlist"));
+    } finally {
+      setSyncingNifty200(false);
+    }
+  }
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<WatchlistFilter, number> = {
+      ALL: rows.length,
+      ACTIVE: 0,
+      PAUSED: 0,
+      PENDING_SYNC: 0,
+      FROZEN_ASM: 0,
+    };
+
+    for (const row of rows) {
+      if (row.is_active) {
+        counts.ACTIVE += 1;
+      } else {
+        counts.PAUSED += 1;
+      }
+      if (!(row.upstox_key && row.groww_symbol)) {
+        counts.PENDING_SYNC += 1;
+      }
+      if (row.is_frozen || row.is_asm_gsm) {
+        counts.FROZEN_ASM += 1;
+      }
+    }
+
+    return counts;
+  }, [rows]);
+
+  const filteredRows = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return rows.filter((row) => {
+      if (!matchesWatchlistFilter(row, activeFilter)) {
+        return false;
+      }
+      if (!query) {
+        return true;
+      }
+      return (
+        row.symbol.toLowerCase().includes(query) ||
+        row.isin.toLowerCase().includes(query) ||
+        (row.company_name ?? "").toLowerCase().includes(query)
+      );
+    });
+  }, [rows, activeFilter, searchQuery]);
+
+  const activeCount = filterCounts.ACTIVE;
 
   return (
     <div className="space-y-6">
@@ -210,20 +334,65 @@ export default function WatchlistPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="rounded-full border border-slate-800 bg-[#0f172a] px-3 py-1 text-xs font-semibold text-slate-300 tabular-nums">
             {activeCount} Active / {rows.length} Total
           </span>
           <button
             type="button"
+            disabled={syncingNifty200 || loading}
+            onClick={() => void handleSyncNifty200()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {syncingNifty200 ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            <span>{syncingNifty200 ? "Syncing Nifty 200..." : "Sync Nifty 200"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={loading || syncingNifty200}
             onClick={() => void fetchWatchlist()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0f172a] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0f172a] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>
           </button>
         </div>
       </div>
+
+      {syncBanner && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span>
+              Nifty 200 synced:{" "}
+              <strong className="font-semibold text-white tabular-nums">
+                {syncBanner.constituents ?? 0}
+              </strong>{" "}
+              constituents,{" "}
+              <strong className="font-semibold text-white tabular-nums">
+                {syncBanner.upserted ?? 0}
+              </strong>{" "}
+              upserted,{" "}
+              <strong className="font-semibold text-white tabular-nums">
+                {syncBanner.matched_upstox ?? 0}
+              </strong>{" "}
+              matched Upstox.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncBanner(null)}
+            aria-label="Dismiss sync status"
+            className="rounded p-1 text-emerald-300/80 transition hover:bg-emerald-500/20 hover:text-emerald-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
@@ -328,6 +497,66 @@ export default function WatchlistPage() {
         </form>
       </section>
 
+      {/* Search & Filter Controls */}
+      <section className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-[#0f172a] p-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="relative flex-1 sm:max-w-sm">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter by symbol, ISIN, or company..."
+              aria-label="Filter watchlist stocks"
+              className="w-full rounded-lg border border-slate-700/80 bg-[#070b14] py-2 pl-9 pr-8 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <span className="text-xs font-medium text-slate-400 tabular-nums">
+            Showing {filteredRows.length} of {rows.length} stocks
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {FILTER_TABS.map((tab) => {
+            const isSelected = activeFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setActiveFilter(tab.key)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  isSelected
+                    ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-inset ring-emerald-500/40"
+                    : "bg-[#070b14] text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
+                    isSelected
+                      ? "bg-emerald-500/25 text-emerald-200"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  {filterCounts[tab.key]}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Watchlist Table */}
       <section className="overflow-hidden rounded-xl border border-slate-800 bg-[#0f172a]">
         {loading ? (
@@ -336,11 +565,25 @@ export default function WatchlistPage() {
           </div>
         ) : rows.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-400">
-            Watchlist is empty. Add an NSE symbol &amp; ISIN above to begin.
+            Watchlist is empty. Add an NSE symbol &amp; ISIN above, or click Sync Nifty 200 to begin.
+          </div>
+        ) : filteredRows.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 p-8 text-center text-sm text-slate-400">
+            <span>No stocks match the current search or filter.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                setActiveFilter("ALL");
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 hover:text-white"
+            >
+              Reset filters
+            </button>
           </div>
         ) : (
           <div className="divide-y divide-slate-800/80">
-            {rows.map((row) => {
+            {filteredRows.map((row) => {
               const isMapped = Boolean(row.upstox_key && row.groww_symbol);
               const isBusy = busyId === row.id;
 

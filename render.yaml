@@ -36,6 +36,14 @@ services:
         value: "60"
       - key: COOLDOWN_MINUTES
         value: "15"
+      - key: SCREENER_ENABLED
+        value: "True"
+      - key: SCREENER_MAX_ACTIVE_KEYS
+        value: "80"
+      - key: SCREENER_QUOTE_CHUNK_SIZE
+        value: "100"
+      - key: AUTO_SEED_NIFTY200_IF_EMPTY
+        value: "True"
       - key: SUPABASE_URL
         value: https://nsskoegcygfdfwebzlxc.supabase.co
       - key: SUPABASE_SERVICE_KEY

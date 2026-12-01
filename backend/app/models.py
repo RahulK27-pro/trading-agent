@@ -254,6 +254,7 @@ class HealthResponse(BaseModel):
     scheduler_running: bool
     groww_authenticated: bool
     active_watchlist_count: int
+    screened_keys_count: int = 0
     daily_realized_pnl: float = 0.0
     consecutive_losses: int = 0
     peak_equity: float = 2000.0

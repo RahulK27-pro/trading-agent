@@ -27,7 +27,9 @@ if str(_BACKEND_DIR) not in sys.path:
 from app.broker.groww_exec import GrowwExecutor  # noqa: E402
 from app.broker.symbol_sync import (  # noqa: E402
     GROWW_INSTRUMENTS_URL,
+    NIFTY_200_CSV_URL,
     UPSTOX_INSTRUMENTS_URL,
+    seed_nifty200_watchlist,
     sync_watchlist_symbols,
 )
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager  # noqa: E402
@@ -89,7 +91,7 @@ class MockSupabaseResponse:
 
 
 class MockQueryBuilder:
-    """Fluent query builder supporting select, insert, update, eq, neq, gte, order, limit, and execute."""
+    """Fluent query builder supporting select, insert, upsert, update, eq, neq, gte, order, limit, and execute."""
 
     def __init__(self, store: MockSupabaseClient, table_name: str) -> None:
         self._store = store
@@ -98,6 +100,7 @@ class MockQueryBuilder:
         self._columns: str = "*"
         self._count_mode: str | None = None
         self._payload: Any = None
+        self._on_conflict: str | None = None
         self._filters: list[tuple[str, str, Any]] = []
         self._order_by: tuple[str, bool] | None = None
         self._limit_count: int | None = None
@@ -115,6 +118,16 @@ class MockQueryBuilder:
     ) -> MockQueryBuilder:
         self._operation = "insert"
         self._payload = payload
+        return self
+
+    def upsert(
+        self,
+        payload: dict[str, Any] | list[dict[str, Any]],
+        on_conflict: str | None = None,
+    ) -> MockQueryBuilder:
+        self._operation = "upsert"
+        self._payload = payload
+        self._on_conflict = on_conflict
         return self
 
     def update(self, payload: dict[str, Any]) -> MockQueryBuilder:
@@ -246,6 +259,45 @@ class MockSupabaseClient:
                     rows.append(prepared)
                     inserted.append(copy.deepcopy(prepared))
                 return MockSupabaseResponse(data=inserted)
+
+            if query._operation == "upsert":
+                items = (
+                    query._payload
+                    if isinstance(query._payload, list)
+                    else [query._payload]
+                )
+                conflict_cols = [
+                    c.strip()
+                    for c in (query._on_conflict or "id").split(",")
+                    if c.strip()
+                ]
+                now_iso = datetime.now(timezone.utc).isoformat()
+                upserted: list[dict[str, Any]] = []
+                for item in items:
+                    existing = None
+                    if conflict_cols and all(
+                        item.get(col) is not None for col in conflict_cols
+                    ):
+                        for row in rows:
+                            if all(row.get(col) == item.get(col) for col in conflict_cols):
+                                existing = row
+                                break
+                    if existing is not None:
+                        existing.update(copy.deepcopy(item))
+                        if not existing.get("id"):
+                            existing["id"] = str(uuid4())
+                        existing.setdefault("created_at", now_iso)
+                        if (
+                            query._table_name in ("watchlist", "system_state")
+                            or "updated_at" in existing
+                        ):
+                            existing["updated_at"] = now_iso
+                        upserted.append(copy.deepcopy(existing))
+                    else:
+                        prepared = self._prepare_insert_row(query._table_name, item)
+                        rows.append(prepared)
+                        upserted.append(copy.deepcopy(prepared))
+                return MockSupabaseResponse(data=upserted)
 
             if query._operation == "update":
                 updated: list[dict[str, Any]] = []
@@ -1305,3 +1357,413 @@ async def test_symbol_sync_matches_by_isin() -> None:
     assert rows_by_id[active_row["id"]]["groww_symbol"] == "NSE-RELIANCE"
     assert rows_by_id[inactive_row["id"]]["upstox_key"] is None
     assert rows_by_id[inactive_row["id"]]["groww_symbol"] is None
+
+
+@pytest.mark.asyncio
+async def test_seed_nifty200_watchlist_preserves_existing_and_maps() -> None:
+    """seed_nifty200_watchlist bulk-upserts Nifty 200 EQ constituents and preserves existing is_active."""
+    sb = MockSupabaseClient()
+    preexisting_tcs = (
+        sb.table("watchlist")
+        .insert(
+            {
+                "symbol": "TCS",
+                "company_name": "Tata Consultancy Services Ltd.",
+                "isin": "INE467B01029",
+                "is_active": False,
+                "is_nifty_200": False,
+            }
+        )
+        .execute()
+        .data[0]
+    )
+
+    nifty200_csv = "\n".join(
+        [
+            "Company Name,Industry,Symbol,Series,ISIN Code",
+            "Reliance Industries Ltd.,Oil Gas & Consumable Fuels,RELIANCE,EQ,INE002A01018",
+            "HDFC Bank Ltd.,Financial Services,HDFCBANK,EQ,INE040A01034",
+            "Tata Consultancy Services Ltd.,Information Technology,TCS,EQ,INE467B01029",
+        ]
+    )
+    upstox_payload = gzip.compress(
+        json.dumps(
+            [
+                {
+                    "segment": "NSE_EQ",
+                    "instrument_type": "EQ",
+                    "isin": "INE002A01018",
+                    "instrument_key": "NSE_EQ|INE002A01018",
+                    "trading_symbol": "RELIANCE",
+                },
+                {
+                    "segment": "NSE_EQ",
+                    "instrument_type": "EQ",
+                    "isin": "INE040A01034",
+                    "instrument_key": "NSE_EQ|INE040A01034",
+                    "trading_symbol": "HDFCBANK",
+                },
+                {
+                    "segment": "NSE_EQ",
+                    "instrument_type": "EQ",
+                    "isin": "INE467B01029",
+                    "instrument_key": "NSE_EQ|INE467B01029",
+                    "trading_symbol": "TCS",
+                },
+            ]
+        ).encode("utf-8")
+    )
+    groww_csv = "\n".join(
+        [
+            "exchange,segment,instrument_type,isin,groww_symbol,trading_symbol",
+            "NSE,CASH,EQ,INE002A01018,NSE-RELIANCE,RELIANCE",
+            "NSE,CASH,EQ,INE040A01034,NSE-HDFCBANK,HDFCBANK",
+            "NSE,CASH,EQ,INE467B01029,NSE-TCS,TCS",
+        ]
+    )
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == NIFTY_200_CSV_URL:
+            return httpx.Response(200, text=nifty200_csv)
+        if url == UPSTOX_INSTRUMENTS_URL:
+            return httpx.Response(200, content=upstox_payload)
+        if url == GROWW_INSTRUMENTS_URL:
+            return httpx.Response(200, text=groww_csv)
+        return httpx.Response(404, text="Not Found")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_mock_transport)
+    ) as mock_client:
+        counts = await seed_nifty200_watchlist(
+            supabase_client=sb, http_client=mock_client
+        )
+
+    assert counts == {
+        "constituents": 3,
+        "matched_upstox": 3,
+        "matched_groww": 3,
+        "upserted": 3,
+    }
+    assert len(sb.tables["watchlist"]) == 3
+
+    rows_by_symbol = {row["symbol"]: row for row in sb.tables["watchlist"]}
+    for sym, expected_isin, expected_key, expected_groww in (
+        ("RELIANCE", "INE002A01018", "NSE_EQ|INE002A01018", "NSE-RELIANCE"),
+        ("HDFCBANK", "INE040A01034", "NSE_EQ|INE040A01034", "NSE-HDFCBANK"),
+    ):
+        row = rows_by_symbol[sym]
+        assert row["isin"] == expected_isin
+        assert row["is_active"] is True
+        assert row["is_nifty_200"] is True
+        assert row["upstox_key"] == expected_key
+        assert row["groww_symbol"] == expected_groww
+        assert row["is_frozen"] is False
+        assert row["id"]
+        assert row["created_at"]
+        assert row["updated_at"]
+
+    tcs_row = rows_by_symbol["TCS"]
+    assert tcs_row["id"] == preexisting_tcs["id"]
+    assert tcs_row["is_active"] is False
+    assert tcs_row["is_nifty_200"] is True
+    assert tcs_row["upstox_key"] == "NSE_EQ|INE467B01029"
+    assert tcs_row["groww_symbol"] == "NSE-TCS"
+
+
+@pytest.mark.asyncio
+async def test_two_stage_screener_filters_price_volume_adr_and_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-stage screener filters price/frozen/ADV/ADR, computes prev_close=ltp-net_change, caps, and drives market_open."""
+    settings = _make_settings(
+        screener_enabled=True,
+        screener_max_active_keys=3,
+        min_stock_price=100.0,
+        max_stock_price=1850.0,
+        min_avg_daily_volume=500_000,
+        upstox_analytics_token="test-token",
+    )
+    sb = MockSupabaseClient()
+    candidates = [
+        ("PENNY", "INE001", "NSE_EQ|INE001", False),
+        ("EXPENSIVE", "INE002", "NSE_EQ|INE002", False),
+        ("FROZEN", "INE003", "NSE_EQ|INE003", True),
+        ("LOWVOL", "INE004", "NSE_EQ|INE004", False),
+        ("LOWADR", "INE005", "NSE_EQ|INE005", False),
+        ("WIN1", "INE006", "NSE_EQ|INE006", False),
+        ("WIN2", "INE007", "NSE_EQ|INE007", False),
+        ("WIN3", "INE008", "NSE_EQ|INE008", False),
+        ("WIN4", "INE009", "NSE_EQ|INE009", False),
+    ]
+    for sym, isin, upstox_key, is_frozen in candidates:
+        sb.table("watchlist").insert(
+            {
+                "symbol": sym,
+                "isin": isin,
+                "upstox_key": upstox_key,
+                "groww_symbol": f"NSE-{sym}",
+                "is_active": True,
+                "is_nifty_200": True,
+                "is_frozen": is_frozen,
+            }
+        ).execute()
+
+    # Upstox v2 quotes omit `prev_close` and set `ohlc.close == last_price` so
+    # `prev_close` must be derived from `last_price - net_change`.
+    v2_quotes: dict[str, dict[str, Any]] = {
+        "NSE_EQ|INE001": {
+            "instrument_token": "NSE_EQ|INE001",
+            "last_price": 85.0,
+            "net_change": 5.0,
+            "ohlc": {"open": 84.0, "high": 86.0, "low": 82.0, "close": 85.0},
+            "volume": 2_000_000,
+        },
+        "NSE_EQ|INE002": {
+            "instrument_token": "NSE_EQ|INE002",
+            "last_price": 2100.0,
+            "net_change": 50.0,
+            "ohlc": {"open": 2080.0, "high": 2120.0, "low": 2060.0, "close": 2100.0},
+            "volume": 2_000_000,
+        },
+        "NSE_EQ|INE004": {
+            "instrument_token": "NSE_EQ|INE004",
+            "last_price": 412.0,
+            "net_change": 12.0,
+            "ohlc": {"open": 408.0, "high": 416.0, "low": 404.0, "close": 412.0},
+            "volume": 600_000,
+        },
+        "NSE_EQ|INE005": {
+            "instrument_token": "NSE_EQ|INE005",
+            "last_price": 612.0,
+            "net_change": 12.0,
+            "ohlc": {"open": 606.0, "high": 615.0, "low": 605.0, "close": 612.0},
+            "volume": 1_200_000,
+        },
+        "NSE_EQ|INE006": {
+            "instrument_token": "NSE_EQ|INE006",
+            "last_price": 520.0,
+            "net_change": 20.0,
+            "ohlc": {"open": 515.0, "high": 526.0, "low": 510.0, "close": 520.0},
+            "volume": 3_000_000,
+        },
+        "NSE_EQ|INE007": {
+            "instrument_token": "NSE_EQ|INE007",
+            "last_price": 310.0,
+            "net_change": 10.0,
+            "ohlc": {"open": 306.0, "high": 312.0, "low": 303.0, "close": 310.0},
+            "volume": 1_800_000,
+        },
+        "NSE_EQ|INE008": {
+            "instrument_token": "NSE_EQ|INE008",
+            "last_price": 204.0,
+            "net_change": 4.0,
+            "ohlc": {"open": 202.0, "high": 205.0, "low": 201.0, "close": 204.0},
+            "volume": 1_000_000,
+        },
+        "NSE_EQ|INE009": {
+            "instrument_token": "NSE_EQ|INE009",
+            "last_price": 150.75,
+            "net_change": 0.75,
+            "ohlc": {"open": 150.3, "high": 151.5, "low": 150.0, "close": 150.75},
+            "volume": 600_000,
+        },
+    }
+
+    daily_specs: dict[str, tuple[float, float, float, int]] = {
+        "NSE_EQ|INE004": (400.0, 406.0, 396.0, 350_000),   # ADV < 500_000 -> pruned
+        "NSE_EQ|INE005": (600.0, 601.5, 599.5, 1_200_000), # ADR ~ 0.33% < 1.0% -> pruned
+        "NSE_EQ|INE006": (500.0, 510.0, 495.0, 1_500_000), # ADR 3.0%, ADV 1.5M
+        "NSE_EQ|INE007": (300.0, 305.0, 298.0, 1_200_000), # ADR 2.33%, ADV 1.2M
+        "NSE_EQ|INE008": (200.0, 202.0, 199.0, 900_000),   # ADR 1.5%, ADV 900K
+        "NSE_EQ|INE009": (150.0, 151.2, 149.4, 700_000),   # ADR 1.2%, ADV 700K -> capped out
+    }
+
+    def _build_daily_bars(
+        close_p: float, high_p: float, low_p: float, vol: int, days: int = 25
+    ) -> list[Candle]:
+        start = datetime(2026, 10, 15, 9, 15, 0, tzinfo=IST)
+        return [
+            Candle(
+                timestamp=start + timedelta(days=idx),
+                open=close_p,
+                high=high_p,
+                low=low_p,
+                close=close_p,
+                volume=vol,
+            )
+            for idx in range(days)
+        ]
+
+    async def _mock_fetch_historical(
+        upstox_key: str,
+        interval: str = "5minute",
+        count: int = 30,
+        client: httpx.AsyncClient | None = None,
+    ) -> list[Candle]:
+        assert interval == "day"
+        if upstox_key == NIFTY_50_KEY:
+            start = datetime(2026, 9, 1, 9, 15, 0, tzinfo=IST)
+            return [
+                Candle(
+                    timestamp=start + timedelta(days=idx),
+                    open=24000.0 + idx * 10.0,
+                    high=24050.0 + idx * 10.0,
+                    low=23980.0 + idx * 10.0,
+                    close=24030.0 + idx * 10.0,
+                    volume=0,
+                )
+                for idx in range(55)
+            ]
+        spec = daily_specs.get(upstox_key)
+        if spec is None:
+            return []
+        return _build_daily_bars(*spec)
+
+    upstox_feed = UpstoxFeedManager(settings)
+    batch_quote_mock = AsyncMock(return_value=v2_quotes)
+    monkeypatch.setattr(upstox_feed, "fetch_batch_quotes", batch_quote_mock)
+    monkeypatch.setattr(upstox_feed, "fetch_historical_candles", _mock_fetch_historical)
+
+    # Verify Stage 1 filters out < 100, > 1850, and frozen, and derives prev_close = ltp - net_change
+    stage1 = await upstox_feed.screen_stocks_in_play(
+        sb.tables["watchlist"], max_candidates=6
+    )
+    requested_keys = batch_quote_mock.await_args.args[0]
+    assert "NSE_EQ|INE003" not in requested_keys
+    stage1_symbols = [item["symbol"] for item in stage1]
+    assert "PENNY" not in stage1_symbols
+    assert "EXPENSIVE" not in stage1_symbols
+    assert "FROZEN" not in stage1_symbols
+    win1_stage1 = next(item for item in stage1 if item["symbol"] == "WIN1")
+    # prev_close = 520 - 20 = 500 -> gap_pct = (515 - 500) / 500 * 100 = 3.0%
+    assert win1_stage1["gap_pct"] == pytest.approx(3.0, rel=1e-3)
+    assert stage1_symbols.index("WIN1") < stage1_symbols.index("WIN2")
+    assert stage1_symbols.index("WIN2") < stage1_symbols.index("WIN3")
+    assert stage1_symbols.index("WIN3") < stage1_symbols.index("WIN4")
+
+    groww_exec = GrowwExecutor(settings, supabase_client=sb)
+    scheduler = MarketScheduler(
+        settings,
+        upstox_feed,
+        groww_exec,
+        supabase_client=sb,
+    )
+
+    summary = await scheduler.run_two_stage_screener()
+    assert summary["universe_count"] == 9
+    assert summary["stage1_count"] == 6
+    assert summary["finalist_count"] == 3
+    assert summary["top_symbols"] == ["WIN1", "WIN2", "WIN3"]
+    assert scheduler.screened_keys_count == 3
+
+    lowvol_stats = upstox_feed.get_daily_stats("NSE_EQ|INE004")
+    lowadr_stats = upstox_feed.get_daily_stats("NSE_EQ|INE005")
+    assert lowvol_stats is not None and lowvol_stats.avg_daily_volume_20 == 350_000
+    assert lowadr_stats is not None and lowadr_stats.adr_pct < 1.0
+
+    # Verify market_open() subscribes ONLY the 3 screened finalists
+    monkeypatch.setattr(
+        "app.scheduler.is_nse_trading_day",
+        lambda *_args, **_kwargs: (True, "NSE trading day"),
+    )
+    start_mock = AsyncMock()
+    monkeypatch.setattr(upstox_feed, "start", start_mock)
+
+    await scheduler.market_open()
+    start_mock.assert_awaited_once()
+    subscribed_keys = start_mock.await_args.args[0]
+    assert subscribed_keys == ["NSE_EQ|INE006", "NSE_EQ|INE007", "NSE_EQ|INE008"]
+    assert len(subscribed_keys) == scheduler.screened_keys_count == 3
+    assert scheduler.market_session_active is True
+
+
+def test_api_sync_nifty200_and_screener_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ptb_app: FakePTBApplication,
+) -> None:
+    """Nifty 200 sync and screener refresh endpoints enforce Bearer auth and expose screened_keys_count."""
+    settings = _make_settings(paper_trading=True, api_bearer_token="test-secret")
+    sb = MockSupabaseClient()
+
+    sync_mock = AsyncMock(
+        return_value={
+            "constituents": 200,
+            "matched_upstox": 198,
+            "matched_groww": 197,
+            "upserted": 200,
+        }
+    )
+    monkeypatch.setattr("app.main.seed_nifty200_watchlist", sync_mock)
+
+    app = create_app(settings=settings, supabase_client=sb)
+    with TestClient(app) as client:
+        assert client.post("/api/watchlist/sync-nifty200").status_code == 401
+        assert (
+            client.post(
+                "/api/watchlist/sync-nifty200",
+                headers={"Authorization": "Bearer wrong-secret"},
+            ).status_code
+            == 401
+        )
+        assert client.post("/api/screener/refresh").status_code == 401
+        assert (
+            client.post(
+                "/api/screener/refresh",
+                headers={"Authorization": "Bearer wrong-secret"},
+            ).status_code
+            == 401
+        )
+
+        sync_resp = client.post(
+            "/api/watchlist/sync-nifty200",
+            headers={"Authorization": "Bearer test-secret"},
+        )
+        assert sync_resp.status_code == 200
+        assert sync_resp.json() == {
+            "status": "ok",
+            "constituents": 200,
+            "matched_upstox": 198,
+            "matched_groww": 197,
+            "upserted": 200,
+        }
+        sync_mock.assert_awaited_once_with(supabase_client=sb)
+
+        async def _fake_run_screener() -> dict[str, Any]:
+            app.state.scheduler._screened_symbol_map = {
+                "NSE_EQ|INE002A01018": "RELIANCE",
+                "NSE_EQ|INE040A01034": "HDFCBANK",
+            }
+            return {
+                "universe_count": 200,
+                "stage1_count": 80,
+                "finalist_count": 2,
+                "top_symbols": ["RELIANCE", "HDFCBANK"],
+            }
+
+        screener_mock = AsyncMock(side_effect=_fake_run_screener)
+        monkeypatch.setattr(
+            app.state.scheduler, "run_two_stage_screener", screener_mock
+        )
+
+        refresh_resp = client.post(
+            "/api/screener/refresh",
+            headers={"Authorization": "Bearer test-secret"},
+        )
+        assert refresh_resp.status_code == 200
+        assert refresh_resp.json() == {
+            "status": "ok",
+            "feed_refreshed": False,
+            "universe_count": 200,
+            "stage1_count": 80,
+            "finalist_count": 2,
+            "top_symbols": ["RELIANCE", "HDFCBANK"],
+        }
+        screener_mock.assert_awaited_once()
+
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        health_body = health_resp.json()
+        assert "screened_keys_count" in health_body
+        assert health_body["screened_keys_count"] == 2
+

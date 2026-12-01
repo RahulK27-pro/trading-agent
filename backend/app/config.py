@@ -60,6 +60,12 @@ class Settings(BaseSettings):
     proposal_ttl_seconds: int = 60
     cooldown_minutes: int = 15
 
+    # Nifty 200 bulk seeding & Stage 1 batch quote screener
+    screener_enabled: bool = True
+    screener_max_active_keys: int = 80
+    screener_quote_chunk_size: int = 100
+    auto_seed_nifty200_if_empty: bool = True
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""
