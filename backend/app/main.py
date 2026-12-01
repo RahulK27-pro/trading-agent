@@ -464,7 +464,19 @@ def create_app(
         allow_headers=["*"],
     )
 
-    @fastapi_app.get("/api/health", response_model=HealthResponse)
+    @fastapi_app.api_route("/", methods=["GET", "HEAD"])
+    async def root_status() -> dict[str, str]:
+        return {
+            "status": "ok",
+            "service": "trading-agent-backend",
+            "health": "/api/health",
+        }
+
+    @fastapi_app.api_route(
+        "/api/health",
+        methods=["GET", "HEAD"],
+        response_model=HealthResponse,
+    )
     async def health_check(request: Request) -> HealthResponse:
         state = request.app.state
         cfg: Settings = state.settings

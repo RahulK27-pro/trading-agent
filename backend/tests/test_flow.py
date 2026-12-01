@@ -1263,6 +1263,10 @@ def test_api_reject_and_bearer_auth(fake_ptb_app: FakePTBApplication) -> None:
         assert health_body["paper_trading"] is True
         assert health_body["active_watchlist_count"] == 1
 
+        assert client.head("/api/health").status_code == 200
+        assert client.get("/").status_code == 200
+        assert client.head("/").status_code == 200
+
 
 @pytest.mark.asyncio
 async def test_symbol_sync_matches_by_isin() -> None:
