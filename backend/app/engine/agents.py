@@ -6,7 +6,8 @@ import asyncio
 import logging
 import xml.etree.ElementTree as ET
 from collections import deque
-from datetime import timedelta
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 from urllib.parse import quote_plus
 from uuid import uuid4
@@ -24,8 +25,7 @@ except ImportError:  # pragma: no cover - optional in environments without SDK
 
 from app.broker.groww_exec import GrowwExecutor
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager
-from app.config import calculate_groww_round_trip_fee
-from app.db import get_supabase, now_utc
+from app.db import get_supabase, now_ist, now_utc
 from app.engine.anti_loss import AntiLossGuard, RiskConfig, TradeType
 from app.engine.regime import (
     RegimeAssessment,
@@ -53,6 +53,16 @@ GOOGLE_NEWS_RSS_URL = (
     "https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
 )
 MIN_TARGET_DISTANCE_PCT = 0.01  # Bans < 1% scalps per RULEBOOK.md
+RSS_LOOKBACK_DAYS = 7
+_DAILY_GATE_COUNT_KEYS = (
+    "triggers_evaluated",
+    "safety_rejected",
+    "regime_rejected",
+    "technical_rejected",
+    "news_rejected",
+    "risk_rejected",
+    "proposals_created",
+)
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -101,6 +111,46 @@ def _format_candles_compact(candles: list[Candle], max_rows: int = 20) -> str:
     return "\n".join(lines)
 
 
+def _merge_recent_1m_candles(
+    historical_1m: list[Candle], live_1m: list[Candle], limit: int = 10
+) -> list[Candle]:
+    """Merge historical and live 1m candles without duplicates, keeping latest ``limit``."""
+    by_ts = {c.timestamp: c for c in historical_1m}
+    for candle in live_1m:
+        by_ts[candle.timestamp] = candle
+    if not by_ts:
+        return []
+    ordered = sorted(by_ts.values(), key=lambda c: c.timestamp)
+    return ordered[-limit:]
+
+
+def _format_daily_levels(daily_stats: Any | None) -> str:
+    """Format Weekly AVWAP, PDH, PDL, and CPR from DailyStockStats if available."""
+    if daily_stats is None:
+        return ""
+
+    parts: list[str] = []
+    pdh = float(getattr(daily_stats, "pdh", 0.0) or 0.0)
+    pdl = float(getattr(daily_stats, "pdl", 0.0) or 0.0)
+    if pdh > 0.0 or pdl > 0.0:
+        parts.append(f"PDH={pdh:.2f}, PDL={pdl:.2f}")
+
+    cpr_pivot = float(getattr(daily_stats, "cpr_pivot", 0.0) or 0.0)
+    if cpr_pivot > 0.0:
+        cpr_bc = float(getattr(daily_stats, "cpr_bc", 0.0) or 0.0)
+        cpr_tc = float(getattr(daily_stats, "cpr_tc", 0.0) or 0.0)
+        cpr_w = float(getattr(daily_stats, "cpr_width_pct", 0.0) or 0.0)
+        parts.append(
+            f"CPR(BC={cpr_bc:.2f}, Pivot={cpr_pivot:.2f}, TC={cpr_tc:.2f}, Width={cpr_w:.2f}%)"
+        )
+
+    weekly_avwap = float(getattr(daily_stats, "weekly_avwap", 0.0) or 0.0)
+    if weekly_avwap > 0.0:
+        parts.append(f"Weekly AVWAP={weekly_avwap:.2f}")
+
+    return f"- Daily Levels: {' | '.join(parts)}\n" if parts else ""
+
+
 class MultiAgentPipeline:
     """Coordinates Technical AI, News AI, and deterministic Gate 3 AntiLossGuard checks."""
 
@@ -117,7 +167,28 @@ class MultiAgentPipeline:
         self.groww_exec = groww_exec
         self._supabase = supabase_client
         self._gemini_client = gemini_client
-        self._recent_rejections: deque[Gate3RejectionRecord] = deque(maxlen=15)
+        self._recent_rejections: deque[Gate3RejectionRecord] = deque(maxlen=50)
+        self._gate_counts_date = now_ist().date()
+        self._daily_gate_counts: dict[str, int] = {
+            key: 0 for key in _DAILY_GATE_COUNT_KEYS
+        }
+
+    def _ensure_daily_gate_counts_current(self) -> None:
+        """Reset daily stage counters when the IST trading date rolls over."""
+        today_ist = now_ist().date()
+        if today_ist != self._gate_counts_date:
+            self._gate_counts_date = today_ist
+            self._daily_gate_counts = {key: 0 for key in _DAILY_GATE_COUNT_KEYS}
+
+    def _increment_gate_count(self, key: str) -> None:
+        """Increment a daily stage counter after checking IST date rollover."""
+        self._ensure_daily_gate_counts_current()
+        self._daily_gate_counts[key] = self._daily_gate_counts.get(key, 0) + 1
+
+    def get_daily_gate_counts(self) -> dict[str, int]:
+        """Return a copy of today's IST gate evaluation and rejection counters."""
+        self._ensure_daily_gate_counts_current()
+        return dict(self._daily_gate_counts)
 
     def _record_rejection(
         self, trigger: ScannerTrigger, stage: str, reason: str
@@ -225,7 +296,14 @@ class MultiAgentPipeline:
                 err_str = str(exc)
                 is_retryable = isinstance(exc, TimeoutError) or any(
                     code in err_str
-                    for code in ("404", "503", "NOT_FOUND", "UNAVAILABLE")
+                    for code in (
+                        "404",
+                        "429",
+                        "503",
+                        "NOT_FOUND",
+                        "UNAVAILABLE",
+                        "RESOURCE_EXHAUSTED",
+                    )
                 )
                 if idx + 1 < len(candidate_models) and is_retryable:
                     logger.warning(
@@ -311,16 +389,21 @@ class MultiAgentPipeline:
         """Freeze a watchlist stock in Supabase when a corporate action is detected."""
         try:
             sb = self._get_supabase()
+            freeze_date = now_ist().date().isoformat()
+            clean_reason = reason.strip()
+            if not clean_reason.startswith("CORP_ACTION_FREEZE"):
+                clean_reason = f"CORP_ACTION_FREEZE {freeze_date}: {clean_reason}"
+            clean_reason = clean_reason[:250]
             await asyncio.to_thread(
                 lambda: sb.table("watchlist")
-                .update({"is_frozen": True, "freeze_reason": reason[:250]})
+                .update({"is_frozen": True, "freeze_reason": clean_reason})
                 .eq("symbol", trigger.symbol)
                 .execute()
             )
             logger.warning(
                 "Frozen watchlist stock %s due to corporate action: %s",
                 trigger.symbol,
-                reason,
+                clean_reason,
             )
         except Exception as exc:
             logger.warning(
@@ -363,13 +446,19 @@ class MultiAgentPipeline:
         system_state: SystemStateRecord | None = None,
     ) -> TechnicalPrediction:
         """Analyze multi-timeframe price action and RULEBOOK constraints via Gemini."""
-        stock_5m, stock_15m, stock_day, nifty_5m, nifty_15m = await asyncio.gather(
-            self._safe_fetch_historical(trigger.upstox_key, "5minute", 30),
-            self._safe_fetch_historical(trigger.upstox_key, "15minute", 30),
-            self._safe_fetch_historical(trigger.upstox_key, "day", 20),
-            self._safe_fetch_historical(NIFTY_50_KEY, "5minute", 20),
-            self._safe_fetch_historical(NIFTY_50_KEY, "15minute", 20),
+        stock_1m_hist, stock_5m, stock_15m, stock_day, nifty_5m, nifty_15m = (
+            await asyncio.gather(
+                self._safe_fetch_historical(trigger.upstox_key, "1minute", 10),
+                self._safe_fetch_historical(trigger.upstox_key, "5minute", 30),
+                self._safe_fetch_historical(trigger.upstox_key, "15minute", 30),
+                self._safe_fetch_historical(trigger.upstox_key, "day", 20),
+                self._safe_fetch_historical(NIFTY_50_KEY, "5minute", 20),
+                self._safe_fetch_historical(NIFTY_50_KEY, "15minute", 20),
+            )
         )
+
+        live_1m = self.upstox_feed.get_candles(trigger.upstox_key, "1m", 10)
+        stock_1m = _merge_recent_1m_candles(stock_1m_hist, live_1m, limit=10)
 
         if not stock_5m:
             stock_5m = self.upstox_feed.get_candles(trigger.upstox_key, "5m", 30)
@@ -389,52 +478,77 @@ class MultiAgentPipeline:
         risk_cfg = RiskConfig.from_settings(
             self.settings, current_equity=equity, use_dynamic_fees=True
         )
+        guard = AntiLossGuard(risk_cfg)
         active_regime = regime or self._evaluate_current_regime()
-        is_swing = trigger.trade_type == "SWING"
+        trade_type_enum = TradeType(trigger.trade_type)
+        is_swing = trade_type_enum == TradeType.SWING
         max_fee_ratio = float(getattr(self.settings, "max_fee_to_profit_ratio", 0.20))
-        max_cap = risk_cfg.max_cnc_capital if is_swing else risk_cfg.max_mis_capital
-        est_qty = max(1, int(max_cap // max(float(trigger.trigger_price), 1.0)))
+
+        est_cap, est_risk = guard.resolve_throttled_limits(
+            trade_type_enum, active_regime.size_throttle
+        )
+        price_ref = max(float(trigger.trigger_price), 1.0)
+        est_qty = max(1, int(est_cap // price_ref)) if est_cap > 0.0 else 0
         est_order_value = est_qty * max(float(trigger.trigger_price), 0.0)
-        if est_order_value > 0.0:
-            est_fee = calculate_groww_round_trip_fee(
-                est_order_value, "CNC" if is_swing else "MIS", 1
+        est_fee = guard.fee_for_trade(
+            trade_type_enum, order_value=est_order_value, num_exits=1
+        )
+        if risk_cfg.use_dynamic_fees and est_cap > 0.0 and est_order_value > 0.0:
+            fee_capped_qty = min(
+                est_qty, int(max(0.0, est_cap - est_fee) // price_ref)
             )
-        else:
-            est_fee = (
-                risk_cfg.cnc_round_trip_fee if is_swing else risk_cfg.mis_round_trip_fee
-            )
+            if fee_capped_qty >= 1 and fee_capped_qty != est_qty:
+                est_qty = fee_capped_qty
+                est_order_value = est_qty * float(trigger.trigger_price)
+                est_fee = guard.fee_for_trade(
+                    trade_type_enum, order_value=est_order_value, num_exits=1
+                )
+
         min_gross = est_fee / max_fee_ratio
+        min_rr = 2.5 if is_swing else 2.0
 
         if is_swing:
             target_expectation = (
-                f"+11.5% to +15%+ (Min Net R:R 1:2.5 for CNC Swing; target gross profit MUST exceed "
-                f"INR {min_gross:.2f} so INR {est_fee:.2f} dynamic CNC fee stays < 20%)"
+                f"+11.5% to +15%+ (Min Net R:R {min_rr:.1f} for CNC Swing; gross_profit MUST exceed "
+                f"INR {min_gross:.2f} so INR {est_fee:.2f} Groww CNC fee stays < 20%)"
             )
         else:
             target_expectation = (
-                f"+2.0% to +2.5%+ (Min Net R:R 1:2.0 for MIS Intraday; target gross profit MUST exceed "
-                f"INR {min_gross:.2f} so INR {est_fee:.2f} dynamic MIS fee stays < 20%)"
+                f"+2.0% to +2.5%+ (Min Net R:R {min_rr:.1f} for MIS Intraday; gross_profit MUST exceed "
+                f"INR {min_gross:.2f} so INR {est_fee:.2f} Groww MIS fee stays < 20%)"
             )
         max_stop_ref = (
             f"<= 1.5 * ATR(14) ({1.5 * trigger.atr_14:.2f} pts)"
             if trigger.is_episodic_pivot and trigger.atr_14 > 0
             else f"<= 1.0 * ADR ({trigger.adr_points:.2f} pts)"
         )
+        daily_levels_line = _format_daily_levels(
+            self.upstox_feed.get_daily_stats(trigger.upstox_key)
+        )
 
         prompt = (
             "You are an institutional Indian NSE quantitative technical analyst.\n"
             f"Evaluate this {trigger.trade_type} trigger under strict RULEBOOK.md rules:\n"
             f"- Account Tier: {risk_cfg.account_tier} (Equity INR {equity:,.2f}, "
-            f"Max Risk/Trade=INR {risk_cfg.max_risk_per_trade:,.2f}, "
+            f"Deployable Cap=INR {est_cap:,.2f}, Est Qty={est_qty}, "
+            f"Est Groww Round-Trip Fee=INR {est_fee:.2f}, Max Risk/Trade=INR {est_risk:,.2f}, "
             f"Max Open Positions={risk_cfg.max_open_positions})\n"
             f"- Market Regime: Regime {active_regime.regime} ({active_regime.label}, "
             f"Size Throttle={active_regime.size_throttle:.2f}x, "
             f"Allowed Modes={','.join(active_regime.allowed_modes)})\n"
             f"- Strategy: {trigger.strategy_name} (is_episodic_pivot={trigger.is_episodic_pivot})\n"
+            "- Net R:R Formula: Net R:R = (gross_profit - fee) / (price_risk + fee) >= 2.0 (MIS) / 2.5 (CNC), "
+            f"where gross_profit = abs(target - entry) * {est_qty} and price_risk = abs(entry - stop_loss) * {est_qty}.\n"
             f"- Target Expectation: {target_expectation}\n"
             f"- Stop-Loss Cap: {max_stop_ref}. NEVER widen stops beyond this cap.\n"
+            "- Strategy Nuances:\n"
+            "  (1) Institutional VWAP Pullback intentionally triggers on a light pullback followed by resumption — "
+            "do NOT reject solely for moderate 1m pullback volume.\n"
+            "  (2) For intraday SELL setups during a bullish Nifty day, evaluate stock-specific relative weakness "
+            "against VWAP/PDH rather than automatically vetoing all shorts.\n"
             "- BANNED: NEVER propose < 1% target scalps (abs(target - entry) / entry MUST be >= 0.01).\n"
             "- BANNED: NEVER propose parabolic shorting (do not short rising breakout spikes).\n"
+            f"- Side Alignment: Returned side MUST match trigger side_bias ({trigger.side_bias}).\n"
             "- Geometry: For BUY, stop_loss < entry_price < target_price. For SELL, target_price < entry_price < stop_loss.\n\n"
             f"TRIGGER:\n"
             f"- Symbol: {trigger.symbol} ({trigger.upstox_key}) | Trade Type: {trigger.trade_type}\n"
@@ -443,8 +557,10 @@ class MultiAgentPipeline:
             f"- ADR%: {trigger.adr_pct:.2f}% | ADR pts: {trigger.adr_points:.2f} | ATR(14): {trigger.atr_14:.2f}\n"
             f"- ORH: {trigger.orh} | ORL: {trigger.orl}\n"
             f"- VWAP: {trigger.vwap:.2f} | EMA9: {trigger.ema_9:.2f} | EMA21: {trigger.ema_21:.2f}\n"
+            f"{daily_levels_line}"
             f"- RSI(14): {trigger.rsi_14:.2f} | Volume Ratio: {trigger.volume_ratio:.2f}x | RVOL: {trigger.rvol:.2f}x\n"
             f"- Reasons: {', '.join(trigger.reasons)}\n\n"
+            f"STOCK 1m CANDLES (latest 10):\n{_format_candles_compact(stock_1m, 10)}\n\n"
             f"STOCK 5m CANDLES (latest 30):\n{_format_candles_compact(stock_5m, 30)}\n\n"
             f"STOCK 15m CANDLES (latest 20):\n{_format_candles_compact(stock_15m, 20)}\n\n"
             f"STOCK DAILY CANDLES (latest 15):\n{_format_candles_compact(stock_day, 15)}\n\n"
@@ -474,7 +590,13 @@ class MultiAgentPipeline:
             if tech.entry_price > 0
             else 0.0
         )
-        if tech.approved and target_dist_pct < MIN_TARGET_DISTANCE_PCT:
+        if tech.approved and tech.side != trigger.side_bias:
+            updates["approved"] = False
+            updates["setup_quality"] = "WEAK"
+            updates["summary"] = (
+                f"{tech.summary} (Rejected: technical side {tech.side} != trigger side_bias {trigger.side_bias})"
+            ).strip()
+        elif tech.approved and target_dist_pct < MIN_TARGET_DISTANCE_PCT:
             updates["approved"] = False
             updates["setup_quality"] = "WEAK"
             updates["summary"] = (
@@ -484,7 +606,7 @@ class MultiAgentPipeline:
         return tech.model_copy(update=updates) if updates else tech
 
     async def _fetch_stock_headlines(self, symbol: str) -> list[str]:
-        """Fetch up to 8 recent Google News RSS headlines for the NSE symbol."""
+        """Fetch up to 8 Google News RSS headlines from the last 7 days."""
         query = quote_plus(f"{symbol} NSE stock")
         url = GOOGLE_NEWS_RSS_URL.format(query=query)
 
@@ -497,12 +619,28 @@ class MultiAgentPipeline:
             logger.debug("Headline fetch failed for %s: %s", symbol, exc)
             return []
 
+        cutoff = now_utc() - timedelta(days=RSS_LOOKBACK_DAYS)
         headlines: list[str] = []
-        for title_el in root.findall(".//item/title"):
-            if title_el.text:
-                cleaned = title_el.text.strip()
-                if cleaned:
-                    headlines.append(cleaned)
+        for item in root.findall(".//item"):
+            title_el = item.find("title")
+            if title_el is None or not title_el.text:
+                continue
+            cleaned = title_el.text.strip()
+            if not cleaned:
+                continue
+
+            pub_el = item.find("pubDate")
+            if pub_el is not None and pub_el.text and pub_el.text.strip():
+                try:
+                    pub_dt = parsedate_to_datetime(pub_el.text.strip())
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                    if pub_dt < cutoff:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+
+            headlines.append(cleaned)
             if len(headlines) >= 8:
                 break
         return headlines
@@ -518,9 +656,18 @@ class MultiAgentPipeline:
             else "No recent headlines found."
         )
 
+        ep_note = (
+            "Note: This setup is an Episodic Pivot (EP) catalyst breakout — "
+            "do NOT reject or set risk_flag=EARNINGS_IMMINENT solely due to earnings announcements "
+            "unless a corporate action, fraud, regulatory shock, or adverse surprise contradicts the trade.\n"
+            if trigger.is_episodic_pivot
+            else ""
+        )
+
         prompt = (
             "You are an Indian equity event-risk, corporate-action, and news sentiment analyst.\n"
             f"Evaluate headlines for {trigger.symbol} ({trigger.side_bias} {trigger.trade_type} - {trigger.strategy_name}).\n"
+            f"{ep_note}"
             "Extract:\n"
             "1. days_to_earnings (integer days until upcoming quarterly results if mentioned, else null).\n"
             "2. corporate_action_detected=true (and corporate_action_detail) if any split, bonus, merger, demerger, rights issue, or delisting is announced.\n"
@@ -562,6 +709,7 @@ class MultiAgentPipeline:
             ).strip()
         elif (
             trigger.trade_type == "SWING"
+            and not trigger.is_episodic_pivot
             and result.days_to_earnings is not None
             and result.days_to_earnings <= 3
         ):
@@ -571,10 +719,11 @@ class MultiAgentPipeline:
                 f"{result.summary} (Rejected: SWING earnings in {result.days_to_earnings} day(s) <= 3)"
             ).strip()
         elif result.risk_flag != "NONE" and result.approved:
-            updates["approved"] = False
-            updates["summary"] = (
-                f"{result.summary} (Rejected due to risk_flag={result.risk_flag})"
-            ).strip()
+            if not (trigger.is_episodic_pivot and result.risk_flag == "EARNINGS_IMMINENT"):
+                updates["approved"] = False
+                updates["summary"] = (
+                    f"{result.summary} (Rejected due to risk_flag={result.risk_flag})"
+                ).strip()
 
         return result.model_copy(update=updates) if updates else result
 
@@ -768,6 +917,8 @@ class MultiAgentPipeline:
         self, trigger: ScannerTrigger
     ) -> TradeProposalRecord | None:
         """Run Operational Safety, AI agents, and Gate 3 Risk Manager; persist proposal."""
+        self._increment_gate_count("triggers_evaluated")
+
         system_state = await self.groww_exec.get_system_state()
         if system_state.trading_mode != "ACTIVE":
             reason = (
@@ -775,12 +926,14 @@ class MultiAgentPipeline:
                 + (f" ({system_state.paused_reason})" if system_state.paused_reason else "")
             )
             logger.info("Trigger ignored for %s: %s", trigger.symbol, reason)
+            self._increment_gate_count("safety_rejected")
             self._record_rejection(trigger, "Operational Safety", reason)
             return None
 
         if await self._has_duplicate_active_order(trigger.symbol):
             reason = "Duplicate pending proposal or open position exists"
             logger.info("Trigger rejected for %s: %s.", trigger.symbol, reason)
+            self._increment_gate_count("safety_rejected")
             self._record_rejection(trigger, "Operational Safety", reason)
             return None
 
@@ -788,29 +941,31 @@ class MultiAgentPipeline:
         if regime.regime == 4:
             reason = f"Regime 4 Cash Preservation ({'; '.join(regime.reasons) or regime.label})"
             logger.info("Trigger rejected for %s: %s", trigger.symbol, reason)
+            self._increment_gate_count("regime_rejected")
             self._record_rejection(trigger, "Market Regime", reason)
             return None
 
         if trigger.trade_type == "SWING" and "SWING" not in regime.allowed_modes:
             reason = f"Swing blocked in Market Regime {regime.regime} ({regime.label})"
             logger.info("Swing trigger rejected for %s: %s.", trigger.symbol, reason)
+            self._increment_gate_count("regime_rejected")
             self._record_rejection(trigger, "Market Regime", reason)
             return None
 
-        tech, news = await asyncio.gather(
-            self._run_technical_agent(trigger, regime=regime, system_state=system_state),
-            self._run_news_agent(trigger),
+        tech = await self._run_technical_agent(
+            trigger, regime=regime, system_state=system_state
         )
-
         if not tech.approved:
             logger.info(
                 "Proposal rejected by Technical Agent for %s: %s",
                 trigger.symbol,
                 tech.summary,
             )
+            self._increment_gate_count("technical_rejected")
             self._record_rejection(trigger, "Technical AI", tech.summary)
             return None
 
+        news = await self._run_news_agent(trigger)
         if not news.approved:
             logger.info(
                 "Proposal rejected by News Agent for %s (flag=%s): %s",
@@ -818,6 +973,7 @@ class MultiAgentPipeline:
                 news.risk_flag,
                 news.summary,
             )
+            self._increment_gate_count("news_rejected")
             self._record_rejection(
                 trigger,
                 f"News AI ({news.risk_flag})",
@@ -835,6 +991,7 @@ class MultiAgentPipeline:
                 trigger.symbol,
                 reason,
             )
+            self._increment_gate_count("risk_rejected")
             self._record_rejection(trigger, "Risk Manager", reason)
             return None
 
@@ -898,6 +1055,7 @@ class MultiAgentPipeline:
             }
 
         proposal = TradeProposalRecord.model_validate(row_payload)
+        self._increment_gate_count("proposals_created")
         logger.info(
             "Trade proposal %s created for %s (%s %s [%s] qty=%d entry=%.2f sl=%.2f target=%.2f netRR=%.2f)",
             proposal.id,

@@ -158,10 +158,12 @@ def test_exchange_hygiene_and_fundamental_bank_override() -> None:
 def test_phase1_classifier_price_band_regime_and_anti_loss_throttle() -> None:
     cfg = RiskConfig.from_settings(Settings(), current_equity=2000.0, use_dynamic_fees=True)
     assert cfg.account_tier == "PHASE_1"
+    assert cfg.max_cnc_capital == 1900.0
     assert cfg.max_mis_capital == 4500.0
+    assert cfg.max_risk_per_trade == 60.0
 
     clf = TradeClassifier(cfg)
-    # ₹900 stock rejected for Phase 1 CNC unless high-conviction exception
+    # ₹900 stock without high-conviction stays IGNORE in Regime 2; high-conviction CNC is allowed
     snap_expensive = MarketSnapshot(
         symbol="EXPENSIVE",
         ltp=900.0,
@@ -173,12 +175,35 @@ def test_phase1_classifier_price_band_regime_and_anti_loss_throttle() -> None:
         nifty_above_20_ema=True,
         nifty_above_50_ema=True,
         days_to_earnings=20,
-        market_regime=1,
+        market_regime=2,
+        allowed_modes=["SWING", "INTRADAY"],
+        size_throttle=0.75,
+        is_high_conviction_cnc=False,
     )
     assert clf.classify(snap_expensive, current_time=time(15, 5)).trade_type == TradeType.IGNORE
 
+    snap_expensive_hc = MarketSnapshot(
+        symbol="EXPENSIVE_HC",
+        ltp=900.0,
+        adr_pct=3.5,
+        avg_daily_volume=1_000_000,
+        rvol=1.5,
+        above_50_dma=True,
+        above_200_dma=True,
+        nifty_above_20_ema=True,
+        nifty_above_50_ema=True,
+        days_to_earnings=20,
+        market_regime=2,
+        allowed_modes=["SWING", "INTRADAY"],
+        size_throttle=0.75,
+        is_high_conviction_cnc=True,
+    )
+    hc_res = clf.classify(snap_expensive_hc, current_time=time(15, 5))
+    assert hc_res.trade_type == TradeType.SWING
+    assert hc_res.max_qty == 2
+
     # ₹500 stock in 12:30 Midday Freeze is ignored
-    snap_mid = snap_expensive.model_copy(update={"ltp": 500.0}) if hasattr(snap_expensive, "model_copy") else MarketSnapshot(
+    snap_mid = MarketSnapshot(
         symbol="MID",
         ltp=500.0,
         adr_pct=2.5,
@@ -193,9 +218,20 @@ def test_phase1_classifier_price_band_regime_and_anti_loss_throttle() -> None:
     )
     assert clf.classify(snap_mid, current_time=time(12, 30)).trade_type == TradeType.IGNORE
 
-    # Throttle 0.50 halves allocated capital & risk in AntiLossGuard
-    guard = AntiLossGuard(cfg)
-    ok_full, _, qty_full = guard.validate_proposal(
+    # PHASE_1 Regime 2 preserves allocated_cap=₹1,900 CNC / ₹4,500 MIS and max_rupee_risk=₹60
+    guard_p1 = AntiLossGuard(cfg)
+    cnc_cap_r2, cnc_risk_r2 = guard_p1.resolve_throttled_limits(TradeType.SWING, 0.75)
+    mis_cap_r2, mis_risk_r2 = guard_p1.resolve_throttled_limits(TradeType.INTRADAY, 0.75)
+    assert cnc_cap_r2 == 1900.0
+    assert cnc_risk_r2 == 60.0
+    assert mis_cap_r2 == 4500.0
+    assert mis_risk_r2 == 60.0
+
+    # PHASE_2 (₹50,000) applies size_throttle=0.5 so qty_half < qty_full
+    cfg_p2 = RiskConfig.from_settings(Settings(), current_equity=50000.0, use_dynamic_fees=True)
+    assert cfg_p2.account_tier == "PHASE_2"
+    guard_p2 = AntiLossGuard(cfg_p2)
+    ok_full, _, qty_full = guard_p2.validate_proposal(
         TradeType.INTRADAY,
         entry=500.0,
         stop_loss=495.0,
@@ -206,7 +242,7 @@ def test_phase1_classifier_price_band_regime_and_anti_loss_throttle() -> None:
         open_positions=0,
         size_throttle=1.0,
     )
-    ok_half, _, qty_half = guard.validate_proposal(
+    ok_half, _, qty_half = guard_p2.validate_proposal(
         TradeType.INTRADAY,
         entry=500.0,
         stop_loss=495.0,

@@ -21,6 +21,7 @@ from app.broker import GrowwExecutor, UpstoxFeedManager, seed_nifty200_watchlist
 from app.config import Settings, get_settings
 from app.db import get_supabase, now_ist, now_utc, set_supabase_client
 from app.engine import MultiAgentPipeline, QuantScanner, build_radar_snapshot
+from app.engine.anti_loss import RiskConfig
 from app.engine.regime import (
     RegimeAssessment,
     compute_smoothed_breadth,
@@ -288,6 +289,28 @@ async def process_proposal_decision(
         await _mark_proposal_failed(sb, proposal_id, err_msg, decided_via)
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err_msg)
 
+    active_equity = (
+        float(system_state.account_equity)
+        if system_state is not None
+        else float(settings.total_capital)
+    )
+    max_open_pos = RiskConfig.from_settings(
+        settings, current_equity=active_equity
+    ).max_open_positions
+    all_open_res = await asyncio.to_thread(
+        lambda: sb.table("executed_trades")
+        .select("id")
+        .eq("status", "OPEN")
+        .execute()
+    )
+    all_open_rows = all_open_res.data if isinstance(all_open_res.data, list) else []
+    if len(all_open_rows) >= max_open_pos:
+        err_msg = (
+            f"Max open positions ({max_open_pos}) already reached; cannot approve {proposal.symbol}"
+        )
+        await _mark_proposal_failed(sb, proposal_id, err_msg, decided_via)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err_msg)
+
     # 3. Live slippage guard
     if not proposal.upstox_key:
         err_msg = "Proposal missing upstox_key for live LTP check"
@@ -394,6 +417,7 @@ def create_app(
             groww_exec,
             supabase_client=sb,
             on_status_notify=notifier.send_status_message,
+            pipeline=pipeline,
         )
 
         app_instance.state.settings = resolved_settings
@@ -412,6 +436,16 @@ def create_app(
             proposal = await pipeline.evaluate_trigger(trigger)
             if proposal is not None:
                 await notifier.send_trade_proposal(proposal)
+            elif hasattr(scanner, "extend_cooldown"):
+                sig_params = inspect.signature(scanner.extend_cooldown).parameters
+                if "reference_ts" in sig_params:
+                    maybe_coro = scanner.extend_cooldown(
+                        upstox_key, minutes=45, reference_ts=candle.timestamp
+                    )
+                else:
+                    maybe_coro = scanner.extend_cooldown(upstox_key, minutes=45)
+                if inspect.isawaitable(maybe_coro):
+                    await maybe_coro
 
         async def _telegram_approval_handler(
             proposal_id: str,
@@ -594,13 +628,27 @@ def create_app(
     )
     async def get_scanner_radar(request: Request) -> RadarResponse:
         state = request.app.state
-        return build_radar_snapshot(
+        pipeline = getattr(state, "pipeline", None)
+        snapshot = build_radar_snapshot(
             settings=state.settings,
             scheduler=getattr(state, "scheduler", None),
             upstox_feed=getattr(state, "upstox_feed", None),
             scanner=getattr(state, "scanner", None),
-            pipeline=getattr(state, "pipeline", None),
+            pipeline=pipeline,
         )
+        if (
+            not snapshot.gate_counts
+            and pipeline is not None
+            and hasattr(pipeline, "get_daily_gate_counts")
+        ):
+            raw_counts = pipeline.get_daily_gate_counts()
+            if isinstance(raw_counts, dict) and raw_counts:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "gate_counts": {str(k): int(v) for k, v in raw_counts.items()}
+                    }
+                )
+        return snapshot
 
     @fastapi_app.post(
         "/api/system/pause",

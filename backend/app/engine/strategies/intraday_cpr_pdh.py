@@ -11,6 +11,7 @@ _NARROW_CPR_END = time(11, 30)
 _VIRGIN_CPR_END = time(14, 0)
 _PDH_PDL_END = time(14, 30)
 _MIN_BREAKOUT_VOL_RATIO = 1.5
+_MIN_LEVEL_VOL_RATIO = 0.9
 _TOUCH_TOLERANCE = 0.002
 
 
@@ -31,11 +32,15 @@ def _evaluate_virgin_cpr(ctx: StrategyContext) -> StrategySignal | None:
     """Evaluate Virgin CPR first-touch reversal (09:30-14:00)."""
     if not (_SESSION_START <= ctx.now_t <= _VIRGIN_CPR_END) or not ctx.virgin_cprs:
         return None
+    if ctx.volume_ratio < _MIN_LEVEL_VOL_RATIO:
+        return None
 
     close = ctx.close_price
     for raw_bc, raw_tc in ctx.virgin_cprs:
         bc, tc = min(raw_bc, raw_tc), max(raw_bc, raw_tc)
         if bc <= 0.0 or tc <= 0.0:
+            continue
+        if (raw_bc, raw_tc) in ctx.consumed_virgin_cprs or (bc, tc) in ctx.consumed_virgin_cprs:
             continue
 
         if (
@@ -139,9 +144,44 @@ def _sweep_target(ctx: StrategyContext, side_bias: str) -> float | None:
     return None
 
 
+def _sweep_extreme(ctx: StrategyContext, level: float, side_bias: str) -> float | None:
+    """Return 1-bar or 2-bar liquidity-sweep extreme beyond `level`, or None if unpierced."""
+    prev_bar = ctx.candles_1m[-2] if len(ctx.candles_1m) >= 2 else None
+    if side_bias == "SELL":
+        curr_pierced = ctx.high_price > level
+        prev_pierced = prev_bar is not None and float(prev_bar.high) > level
+        if not (curr_pierced or prev_pierced):
+            return None
+        candidates = [
+            v
+            for v in (
+                ctx.high_price if curr_pierced else 0.0,
+                float(prev_bar.high) if prev_pierced and prev_bar is not None else 0.0,
+            )
+            if v > 0.0
+        ]
+        return max(candidates) if candidates else None
+
+    curr_pierced = 0.0 < ctx.low_price < level
+    prev_pierced = prev_bar is not None and 0.0 < float(prev_bar.low) < level
+    if not (curr_pierced or prev_pierced):
+        return None
+    candidates = [
+        v
+        for v in (
+            ctx.low_price if curr_pierced else 0.0,
+            float(prev_bar.low) if prev_pierced and prev_bar is not None else 0.0,
+        )
+        if v > 0.0
+    ]
+    return min(candidates) if candidates else None
+
+
 def _evaluate_pdh_pdl(ctx: StrategyContext) -> StrategySignal | None:
-    """Evaluate PDH/PDL breakout-retest holds and liquidity-sweep reversals (09:30-14:30)."""
+    """Evaluate PDH/PDL breakout-retest holds and 1-2 bar liquidity-sweep reversals (09:30-14:30)."""
     if not (_SESSION_START <= ctx.now_t <= _PDH_PDL_END):
+        return None
+    if ctx.volume_ratio < _MIN_LEVEL_VOL_RATIO:
         return None
 
     close = ctx.close_price
@@ -191,48 +231,40 @@ def _evaluate_pdh_pdl(ctx: StrategyContext) -> StrategySignal | None:
                 ],
             )
 
-    # 2. Liquidity-Sweep Reversal
-    if (
-        ctx.pdh is not None
-        and ctx.pdh > 0.0
-        and ctx.high_price > ctx.pdh
-        and close < ctx.pdh
-        and close < ctx.open_price
-    ):
-        stop = round(ctx.high_price, 2)
-        target = _sweep_target(ctx, "SELL") or _build_rr_target("SELL", close, stop)
-        return StrategySignal(
-            side_bias="SELL",
-            trade_type="INTRADAY",
-            strategy_name="PDH Liquidity-Sweep Reversal",
-            suggested_stop=stop,
-            suggested_target=target,
-            reasons=[
-                f"PDH liquidity sweep ({ctx.high_price:.2f} > {ctx.pdh:.2f}) failed back below",
-                f"Bearish rejection close ({close:.2f} < {ctx.open_price:.2f})",
-            ],
-        )
+    # 2. Liquidity-Sweep Reversal (1-bar or 2-bar sweep & reclaim inside level)
+    if ctx.pdh is not None and ctx.pdh > 0.0 and close < ctx.pdh and close < ctx.open_price:
+        sweep_high = _sweep_extreme(ctx, ctx.pdh, "SELL")
+        if sweep_high is not None:
+            stop = round(sweep_high, 2)
+            target = _sweep_target(ctx, "SELL") or _build_rr_target("SELL", close, stop)
+            return StrategySignal(
+                side_bias="SELL",
+                trade_type="INTRADAY",
+                strategy_name="PDH Liquidity-Sweep Reversal",
+                suggested_stop=stop,
+                suggested_target=target,
+                reasons=[
+                    f"PDH liquidity sweep ({sweep_high:.2f} > {ctx.pdh:.2f}) failed back below",
+                    f"Bearish rejection close ({close:.2f} < {ctx.open_price:.2f})",
+                ],
+            )
 
-    if (
-        ctx.pdl is not None
-        and ctx.pdl > 0.0
-        and 0.0 < ctx.low_price < ctx.pdl
-        and close > ctx.pdl
-        and close > ctx.open_price
-    ):
-        stop = round(ctx.low_price, 2)
-        target = _sweep_target(ctx, "BUY") or _build_rr_target("BUY", close, stop)
-        return StrategySignal(
-            side_bias="BUY",
-            trade_type="INTRADAY",
-            strategy_name="PDL Liquidity-Sweep Reversal",
-            suggested_stop=stop,
-            suggested_target=target,
-            reasons=[
-                f"PDL liquidity sweep ({ctx.low_price:.2f} < {ctx.pdl:.2f}) reclaimed above",
-                f"Bullish rejection close ({close:.2f} > {ctx.open_price:.2f})",
-            ],
-        )
+    if ctx.pdl is not None and ctx.pdl > 0.0 and close > ctx.pdl and close > ctx.open_price:
+        sweep_low = _sweep_extreme(ctx, ctx.pdl, "BUY")
+        if sweep_low is not None:
+            stop = round(sweep_low, 2)
+            target = _sweep_target(ctx, "BUY") or _build_rr_target("BUY", close, stop)
+            return StrategySignal(
+                side_bias="BUY",
+                trade_type="INTRADAY",
+                strategy_name="PDL Liquidity-Sweep Reversal",
+                suggested_stop=stop,
+                suggested_target=target,
+                reasons=[
+                    f"PDL liquidity sweep ({sweep_low:.2f} < {ctx.pdl:.2f}) reclaimed above",
+                    f"Bullish rejection close ({close:.2f} > {ctx.open_price:.2f})",
+                ],
+            )
 
     return None
 

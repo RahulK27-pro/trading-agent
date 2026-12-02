@@ -56,6 +56,18 @@ function formatVwapDist(dist: number | null): string {
   return `${sign}${dist.toFixed(2)}%`;
 }
 
+function pickGateCount(
+  counts: Record<string, number> | undefined,
+  ...keys: string[]
+): number {
+  if (!counts) return 0;
+  for (const key of keys) {
+    const val = counts[key];
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+  }
+  return 0;
+}
+
 function ReadinessBar({ score }: { score: number }) {
   const pct = Math.max(0, Math.min(100, Math.round(score)));
   const barColor =
@@ -89,6 +101,49 @@ export function ScannerRadarSection({
 
   const candidates: RadarCandidate[] = radar?.candidates ?? [];
   const rejections = radar?.recent_rejections ?? [];
+  const gateCounts = radar?.gate_counts;
+  const triggersCount = pickGateCount(
+    gateCounts,
+    "triggers_evaluated",
+    "triggers",
+    "total_triggers",
+    "triggers_received"
+  );
+  const safetyRejectedCount = pickGateCount(
+    gateCounts,
+    "safety",
+    "safety_rejected",
+    "operational_safety"
+  );
+  const regimeRejectedCount = pickGateCount(
+    gateCounts,
+    "regime",
+    "regime_rejected",
+    "market_regime"
+  );
+  const techRejectedCount = pickGateCount(
+    gateCounts,
+    "tech",
+    "tech_rejected",
+    "technical_rejected",
+    "technical"
+  );
+  const newsRejectedCount = pickGateCount(
+    gateCounts,
+    "news",
+    "news_rejected"
+  );
+  const riskRejectedCount = pickGateCount(
+    gateCounts,
+    "risk",
+    "risk_rejected"
+  );
+  const proposalsCount = pickGateCount(
+    gateCounts,
+    "proposals",
+    "proposals_created",
+    "approved"
+  );
   const isOffline = !radar || radar.offline || !radar.ok;
 
   const hasLiveHealth = Boolean(health && health.ok && !health.offline);
@@ -342,49 +397,94 @@ export function ScannerRadarSection({
         </div>
       )}
 
-      {/* Recent In-Memory Gate-3 Rejections */}
-      {rejections.length > 0 && (
+      {/* Today's Gate-3 Pipeline Funnel & Recent In-Memory Rejections */}
+      {(triggersCount > 0 || rejections.length > 0) && (
         <div className="rounded-xl border border-slate-800 bg-[#0f172a]">
-          <button
-            type="button"
-            onClick={() => setShowRejections((prev) => !prev)}
-            className="flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold text-slate-300 transition hover:text-white"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Filter className="h-3.5 w-3.5 text-amber-400" />
-              <span>
-                Recent Gate-3 Filtered Triggers ({rejections.length})
+          {triggersCount > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 px-4 py-2.5 text-[11px] tabular-nums">
+              <span className="mr-1 font-semibold text-slate-300">
+                Today&apos;s Pipeline Funnel:
               </span>
-            </span>
-            {showRejections ? (
-              <ChevronUp className="h-4 w-4 text-slate-400" />
-            ) : (
-              <ChevronDown className="h-4 w-4 text-slate-400" />
-            )}
-          </button>
-
-          {showRejections && (
-            <div className="divide-y divide-slate-800/80 border-t border-slate-800">
-              {rejections.map((item, idx) => (
-                <div
-                  key={`${item.symbol}-${item.rejected_at}-${idx}`}
-                  className="flex flex-col gap-1 px-4 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-bold text-white">{item.symbol}</span>
-                    <TradeTypeBadge tradeType={item.trade_type} />
-                    <StrategyBadge strategy={item.strategy_name} />
-                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                      {item.stage}
-                    </span>
-                    <span className="text-slate-400">{item.reason}</span>
-                  </div>
-                  <span className="shrink-0 text-[11px] text-slate-500 tabular-nums">
-                    {formatIstTime(item.rejected_at)}
-                  </span>
-                </div>
-              ))}
+              <span className="rounded-md bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-300 ring-1 ring-inset ring-sky-500/30">
+                Triggers: {triggersCount}
+              </span>
+              {safetyRejectedCount > 0 && (
+                <span className="rounded-md bg-slate-800 px-2 py-0.5 font-medium text-slate-300 ring-1 ring-inset ring-slate-700">
+                  Safety: {safetyRejectedCount}
+                </span>
+              )}
+              {regimeRejectedCount > 0 && (
+                <span className="rounded-md bg-slate-800 px-2 py-0.5 font-medium text-slate-300 ring-1 ring-inset ring-slate-700">
+                  Regime: {regimeRejectedCount}
+                </span>
+              )}
+              <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300 ring-1 ring-inset ring-amber-500/30">
+                Tech: {techRejectedCount}
+              </span>
+              <span className="rounded-md bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300 ring-1 ring-inset ring-amber-500/30">
+                News: {newsRejectedCount}
+              </span>
+              <span className="rounded-md bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-300 ring-1 ring-inset ring-rose-500/30">
+                Risk: {riskRejectedCount}
+              </span>
+              <span
+                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${
+                  proposalsCount > 0
+                    ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+                    : "bg-slate-800 text-slate-300 ring-slate-700"
+                }`}
+              >
+                Proposals: {proposalsCount}
+              </span>
             </div>
+          )}
+
+          {rejections.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowRejections((prev) => !prev)}
+                className={`flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold text-slate-300 transition hover:text-white ${
+                  triggersCount > 0 ? "border-t border-slate-800" : ""
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Filter className="h-3.5 w-3.5 text-amber-400" />
+                  <span>
+                    Recent Gate-3 Filtered Triggers ({rejections.length})
+                  </span>
+                </span>
+                {showRejections ? (
+                  <ChevronUp className="h-4 w-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-slate-400" />
+                )}
+              </button>
+
+              {showRejections && (
+                <div className="divide-y divide-slate-800/80 border-t border-slate-800">
+                  {rejections.map((item, idx) => (
+                    <div
+                      key={`${item.symbol}-${item.rejected_at}-${idx}`}
+                      className="flex flex-col gap-1 px-4 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-white">{item.symbol}</span>
+                        <TradeTypeBadge tradeType={item.trade_type} />
+                        <StrategyBadge strategy={item.strategy_name} />
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                          {item.stage}
+                        </span>
+                        <span className="text-slate-400">{item.reason}</span>
+                      </div>
+                      <span className="shrink-0 text-[11px] text-slate-500 tabular-nums">
+                        {formatIstTime(item.rejected_at)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

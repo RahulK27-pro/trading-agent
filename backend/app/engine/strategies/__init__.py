@@ -84,6 +84,13 @@ class StrategyContext:
     rs_rating: float | None = None
     avg_daily_volume_20: int = 0
     feature_flags: dict[str, bool] = field(default_factory=dict)
+    nifty_above_20_ema: bool = True
+    nifty_above_50_ema: bool = True
+    ema_9_5m: float = 0.0
+    ema_21_5m: float = 0.0
+    rsi_14_5m: float = 50.0
+    volume_ratio_5m: float = 1.0
+    consumed_virgin_cprs: set[tuple[float, float]] = field(default_factory=set)
 
 
 def to_ist_date(dt: datetime) -> date:

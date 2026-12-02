@@ -67,12 +67,14 @@ class MarketScheduler:
         groww_exec: GrowwExecutor,
         supabase_client: Client | None = None,
         on_status_notify: StatusNotifyCallback | None = None,
+        pipeline: Any | None = None,
     ) -> None:
         self.settings = settings
         self._upstox_feed = upstox_feed
         self._groww_exec = groww_exec
         self._supabase = supabase_client
         self._on_status_notify = on_status_notify
+        self._pipeline = pipeline
         self._scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
         self._market_session_active: bool = False
         self._recovery_task: asyncio.Task[None] | None = None
@@ -141,6 +143,40 @@ class MarketScheduler:
             logger.warning("Failed to count active watchlist rows: %s", exc)
             return 0
 
+    def _prune_stage2_candidates(
+        self,
+        stage1_map: dict[str, str],
+        stage1_scores: dict[str, float],
+        stats_map: dict[str, Any],
+        max_active_keys: int,
+    ) -> dict[str, str]:
+        """Apply Stage-2 Rulebook liquidity, ADR, and price pruning and cap to ``max_active_keys``."""
+        min_avg_daily_volume = int(
+            getattr(self.settings, "min_avg_daily_volume", 500_000)
+        )
+        min_stock_price = float(getattr(self.settings, "min_stock_price", 100.0))
+        max_stock_price = float(getattr(self.settings, "max_stock_price", 1850.0))
+
+        survivors: list[tuple[float, str, str]] = []
+        for key, sym in stage1_map.items():
+            stats = stats_map.get(key)
+            adr_pct = 0.0
+            if stats is not None:
+                avg_vol = float(getattr(stats, "avg_daily_volume_20", 0) or 0)
+                if avg_vol > 0 and avg_vol < min_avg_daily_volume:
+                    continue
+                adr_pct = float(getattr(stats, "adr_pct", 0.0) or 0.0)
+                if adr_pct > 0 and (adr_pct < 1.0 or adr_pct > 8.0):
+                    continue
+                ltp = float(getattr(stats, "ltp", 0.0) or 0.0)
+                if ltp > 0 and not (min_stock_price <= ltp <= max_stock_price):
+                    continue
+            combined_rank = stage1_scores.get(key, 0.0) + adr_pct
+            survivors.append((combined_rank, key, sym))
+
+        survivors.sort(key=lambda item: item[0], reverse=True)
+        return {key: sym for _, key, sym in survivors[:max_active_keys]}
+
     async def run_two_stage_screener(self) -> dict[str, Any]:
         """Run Stage 1 pre-market in-play screen and Stage 2 historical Rulebook pruning."""
         sb = self._get_supabase()
@@ -156,11 +192,6 @@ class MarketScheduler:
         max_active_keys = max(
             1, int(getattr(self.settings, "screener_max_active_keys", 80))
         )
-        min_avg_daily_volume = int(
-            getattr(self.settings, "min_avg_daily_volume", 500_000)
-        )
-        min_stock_price = float(getattr(self.settings, "min_stock_price", 100.0))
-        max_stock_price = float(getattr(self.settings, "max_stock_price", 1850.0))
 
         if screener_enabled:
             stage1 = await self._upstox_feed.screen_stocks_in_play(
@@ -194,33 +225,18 @@ class MarketScheduler:
             except (TypeError, ValueError):
                 stage1_scores[key] = 0.0
 
+        upstox_token = str(
+            getattr(self.settings, "upstox_analytics_token", "") or ""
+        ).strip()
         refreshed = (
             await self._upstox_feed.refresh_daily_stats(stage1_map)
-            if stage1_map
+            if (stage1_map or upstox_token)
             else {}
         ) or {}
 
-        survivors: list[tuple[float, str, str]] = []
-        for key, sym in stage1_map.items():
-            stats = refreshed.get(key)
-            adr_pct = 0.0
-            if stats is not None:
-                avg_vol = float(getattr(stats, "avg_daily_volume_20", 0) or 0)
-                if avg_vol > 0 and avg_vol < min_avg_daily_volume:
-                    continue
-                adr_pct = float(getattr(stats, "adr_pct", 0.0) or 0.0)
-                if adr_pct > 0 and (adr_pct < 1.0 or adr_pct > 8.0):
-                    continue
-                ltp = float(getattr(stats, "ltp", 0.0) or 0.0)
-                if ltp > 0 and not (min_stock_price <= ltp <= max_stock_price):
-                    continue
-            combined_rank = stage1_scores.get(key, 0.0) + adr_pct
-            survivors.append((combined_rank, key, sym))
-
-        survivors.sort(key=lambda item: item[0], reverse=True)
-        self._screened_symbol_map = {
-            key: sym for _, key, sym in survivors[:max_active_keys]
-        }
+        self._screened_symbol_map = self._prune_stage2_candidates(
+            stage1_map, stage1_scores, refreshed, max_active_keys
+        )
         return {
             "universe_count": len(rows),
             "stage1_count": len(stage1_map),
@@ -228,7 +244,89 @@ class MarketScheduler:
             "top_symbols": list(self._screened_symbol_map.values())[:15],
         }
 
-    async def pre_market_prep(self) -> None:
+    async def _auto_unfreeze_expired_corp_actions(self, today_ist: date) -> int:
+        """Safely unfreeze temporary CORP_ACTION_FREEZE rows older than 5 trading or 7 calendar days."""
+        sb = self._get_supabase()
+        res = await asyncio.to_thread(
+            lambda: sb.table("watchlist")
+            .select("id, symbol, is_frozen, is_asm_gsm, freeze_reason, updated_at")
+            .eq("is_frozen", True)
+            .execute()
+        )
+        unfrozen = 0
+        for row in res.data or []:
+            if not isinstance(row, dict) or not row.get("is_frozen", False):
+                continue
+            if row.get("is_asm_gsm", False):
+                continue
+            reason = str(row.get("freeze_reason") or "").strip().upper()
+            if "CORP_ACTION_FREEZE" not in reason:
+                continue
+            updated_dt = _parse_dt_utc(row.get("updated_at"))
+            if updated_dt is None:
+                continue
+            updated_date_ist = updated_dt.astimezone(IST).date()
+            trading_days = _count_trading_days_held(updated_date_ist, today_ist)
+            calendar_days = (today_ist - updated_date_ist).days
+            if trading_days < 5 and calendar_days < 7:
+                continue
+
+            row_id = row.get("id")
+            symbol = str(row.get("symbol") or "").strip()
+            if row_id:
+                await asyncio.to_thread(
+                    lambda rid=row_id: sb.table("watchlist")
+                    .update({"is_frozen": False, "freeze_reason": None})
+                    .eq("id", rid)
+                    .execute()
+                )
+            elif symbol:
+                await asyncio.to_thread(
+                    lambda sym=symbol: sb.table("watchlist")
+                    .update({"is_frozen": False, "freeze_reason": None})
+                    .eq("symbol", sym)
+                    .execute()
+                )
+            else:
+                continue
+            unfrozen += 1
+            logger.info(
+                "Auto-unfroze expired CORP_ACTION_FREEZE for %s (trading_days=%d, calendar_days=%d).",
+                symbol or row_id,
+                trading_days,
+                calendar_days,
+            )
+        return unfrozen
+
+    async def _ensure_breadth_daily_candles(self) -> None:
+        """Ensure daily candles are cached across active Nifty 200 rows for regime breadth."""
+        upstox_token = str(
+            getattr(self.settings, "upstox_analytics_token", "") or ""
+        ).strip()
+        if not upstox_token:
+            return
+        if not hasattr(self._upstox_feed, "refresh_daily_stats"):
+            return
+
+        cached_map = (
+            self._upstox_feed.get_daily_candles_map()
+            if hasattr(self._upstox_feed, "get_daily_candles_map")
+            else {}
+        )
+        rows = await self._fetch_active_screenable_rows()
+        missing_map = {
+            str(r["upstox_key"]).strip(): str(r["symbol"]).strip()
+            for r in rows
+            if str(r["upstox_key"]).strip() not in cached_map
+        }
+        if missing_map:
+            await self._upstox_feed.refresh_daily_stats(missing_map)
+            logger.info(
+                "Cached daily candles for %d additional Nifty 200 breadth stocks.",
+                len(missing_map),
+            )
+
+    async def pre_market_prep(self, *, is_recovery: bool = False) -> None:
         """08:45 IST job: holiday guard, daily reset, ISIN sync, daily stats, reconciliation, variance check."""
         today_ist = now_ist().date()
         is_trading, reason = is_nse_trading_day(today_ist)
@@ -239,16 +337,24 @@ class MarketScheduler:
         logger.info("Running pre-market prep for %s...", today_ist.isoformat())
 
         state = await self._groww_exec.get_system_state()
-        state_reset_updates: dict[str, Any] = {
-            "daily_realized_pnl": 0.0,
-            "consecutive_losses": 0,
-            "daily_swing_entries": 0,
-            "daily_intraday_entries": 0,
-            "last_trading_date": today_ist.isoformat(),
-        }
-        if state.trading_mode == "LOCKED_DAILY":
-            state_reset_updates["trading_mode"] = "ACTIVE"
-        state = await self._groww_exec.update_system_state(state_reset_updates)
+        already_reset_today = is_recovery and state.last_trading_date == today_ist
+        if already_reset_today:
+            logger.info(
+                "Same-day recovery (%s): preserving daily counters and trading_mode=%s.",
+                today_ist.isoformat(),
+                state.trading_mode,
+            )
+        else:
+            state_reset_updates: dict[str, Any] = {
+                "daily_realized_pnl": 0.0,
+                "consecutive_losses": 0,
+                "daily_swing_entries": 0,
+                "daily_intraday_entries": 0,
+                "last_trading_date": today_ist.isoformat(),
+            }
+            if state.trading_mode == "LOCKED_DAILY":
+                state_reset_updates["trading_mode"] = "ACTIVE"
+            state = await self._groww_exec.update_system_state(state_reset_updates)
 
         try:
             active_count = await self.get_active_watchlist_count()
@@ -262,6 +368,13 @@ class MarketScheduler:
                 logger.info("Auto-seeded Nifty 200 watchlist: %s", seed_res)
         except Exception as exc:
             logger.exception("Pre-market Nifty 200 auto-seed failed: %s", exc)
+
+        try:
+            unfrozen = await self._auto_unfreeze_expired_corp_actions(today_ist)
+            if unfrozen:
+                logger.info("Pre-market auto-unfroze %d expired CORP_ACTION_FREEZE rows.", unfrozen)
+        except Exception as exc:
+            logger.exception("Pre-market CORP_ACTION_FREEZE auto-unfreeze failed: %s", exc)
 
         try:
             sb = self._get_supabase()
@@ -283,6 +396,11 @@ class MarketScheduler:
             logger.exception("Pre-market two-stage screener failed: %s", exc)
 
         try:
+            await self._ensure_breadth_daily_candles()
+        except Exception as exc:
+            logger.exception("Pre-market breadth daily candle cache failed: %s", exc)
+
+        try:
             reconcile_res = await self._groww_exec.reconcile_with_groww()
             logger.info("Pre-market Groww reconciliation: %s", reconcile_res)
         except Exception as exc:
@@ -294,7 +412,7 @@ class MarketScheduler:
             threshold_pct = float(
                 getattr(self.settings, "equity_variance_pause_pct", 2.0)
             )
-            if last_close > 0:
+            if last_close > 0 and state.trading_mode == "ACTIVE":
                 variance_pct = abs(current_equity - last_close) / last_close * 100.0
                 if variance_pct > threshold_pct:
                     pause_reason = (
@@ -311,6 +429,26 @@ class MarketScheduler:
                     await self._notify(f"⚠️ SYSTEM PAUSED (Deposit/Withdrawal Check): {pause_reason}")
         except Exception as exc:
             logger.exception("Pre-market equity variance check failed: %s", exc)
+
+    async def _fetch_active_screenable_rows(self) -> list[dict[str, Any]]:
+        """Return active, unfrozen, non-ASM/GSM Nifty 200 rows from Supabase ``watchlist``."""
+        sb = self._get_supabase()
+        res = await asyncio.to_thread(
+            lambda: sb.table("watchlist")
+            .select("*")
+            .eq("is_active", True)
+            .execute()
+        )
+        return [
+            row
+            for row in (res.data or [])
+            if isinstance(row, dict)
+            and row.get("upstox_key")
+            and row.get("symbol")
+            and not row.get("is_frozen", False)
+            and not row.get("is_asm_gsm", False)
+            and row.get("is_nifty_200", True)
+        ]
 
     async def _fetch_active_unfrozen_keys(self) -> list[str]:
         """Return ordered active, unfrozen ``upstox_key`` values from Supabase ``watchlist``."""
@@ -364,7 +502,7 @@ class MarketScheduler:
             return None
 
     async def pre_open_scan(self) -> None:
-        """09:12 IST job: capture pre-open gaps/CPR/circuit bands and evaluate daily regime."""
+        """09:12 IST job: re-rank active Nifty 200 universe on live pre-open gaps and evaluate regime."""
         today_ist = now_ist().date()
         is_trading, reason = is_nse_trading_day(today_ist)
         if not is_trading:
@@ -374,13 +512,103 @@ class MarketScheduler:
         max_active_keys = max(
             1, int(getattr(self.settings, "screener_max_active_keys", 80))
         )
-        keys = list(self._screened_symbol_map.keys())[:max_active_keys]
-        if not keys:
+        rows: list[dict[str, Any]] = []
+        try:
+            rows = await self._fetch_active_screenable_rows()
+        except Exception as exc:
+            logger.exception("Failed fetching active watchlist in pre_open_scan: %s", exc)
+
+        if not rows and self._screened_symbol_map:
+            rows = [
+                {
+                    "upstox_key": key,
+                    "symbol": sym,
+                    "is_active": True,
+                    "is_frozen": False,
+                    "is_asm_gsm": False,
+                    "is_nifty_200": True,
+                }
+                for key, sym in self._screened_symbol_map.items()
+            ]
+
+        screener_enabled = bool(getattr(self.settings, "screener_enabled", True))
+        if (
+            rows
+            and screener_enabled
+            and hasattr(self._upstox_feed, "screen_stocks_in_play")
+        ):
             try:
-                keys = (await self._fetch_active_unfrozen_keys())[:max_active_keys]
+                reranked = await self._upstox_feed.screen_stocks_in_play(
+                    rows, max_candidates=max_active_keys * 2
+                )
+                stage1_map: dict[str, str] = {}
+                stage1_scores: dict[str, float] = {}
+                for item in reranked or []:
+                    if not isinstance(item, dict) or not item.get("upstox_key"):
+                        continue
+                    key = str(item["upstox_key"]).strip()
+                    sym = str(item.get("symbol") or "").strip()
+                    if not key or not sym:
+                        continue
+                    stage1_map[key] = sym
+                    try:
+                        stage1_scores[key] = float(item.get("score") or 0.0)
+                    except (TypeError, ValueError):
+                        stage1_scores[key] = 0.0
+
+                stats_map: dict[str, Any] = {}
+                missing_map: dict[str, str] = {}
+                for key, sym in stage1_map.items():
+                    cached_stat = (
+                        self._upstox_feed.get_daily_stats(key)
+                        if hasattr(self._upstox_feed, "get_daily_stats")
+                        else None
+                    )
+                    if cached_stat is not None:
+                        stats_map[key] = cached_stat
+                    else:
+                        missing_map[key] = sym
+
+                if missing_map and hasattr(self._upstox_feed, "refresh_daily_stats"):
+                    refreshed = (
+                        await self._upstox_feed.refresh_daily_stats(missing_map)
+                    ) or {}
+                    stats_map.update(refreshed)
+
+                refreshed_map = self._prune_stage2_candidates(
+                    stage1_map, stage1_scores, stats_map, max_active_keys
+                )
+                if refreshed_map:
+                    self._screened_symbol_map = refreshed_map
             except Exception as exc:
-                logger.exception("Failed fetching active keys in pre_open_scan: %s", exc)
-                keys = []
+                logger.exception("Pre-open universe re-screening failed: %s", exc)
+        elif rows and not self._screened_symbol_map:
+            self._screened_symbol_map = {
+                str(r["upstox_key"]).strip(): str(r["symbol"]).strip()
+                for r in rows[:max_active_keys]
+            }
+
+        if self._screened_symbol_map and hasattr(self._upstox_feed, "refresh_daily_stats"):
+            missing_map = {
+                key: sym
+                for key, sym in self._screened_symbol_map.items()
+                if not (
+                    hasattr(self._upstox_feed, "get_daily_stats")
+                    and self._upstox_feed.get_daily_stats(key) is not None
+                )
+            }
+            if missing_map:
+                try:
+                    await self._upstox_feed.refresh_daily_stats(missing_map)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed refreshing daily stats for newly screened keys: %s",
+                        exc,
+                    )
+
+        keys = list(self._screened_symbol_map.keys())[:max_active_keys]
+        if not keys and rows:
+            keys = [str(r["upstox_key"]).strip() for r in rows[:max_active_keys]]
 
         gaps: dict[str, dict[str, float]] = {}
         if keys and hasattr(self._upstox_feed, "fetch_preopen_gaps"):
@@ -395,9 +623,10 @@ class MarketScheduler:
             if 1.5 <= abs(float(v.get("gap_pct", 0.0))) <= 5.0
         ]
         logger.info(
-            "Pre-open scan (09:12 IST): captured=%d/%d keys, 1.5%%-5.0%% gaps=%d %s",
+            "Pre-open scan (09:12 IST): universe=%d, screened=%d, gaps_captured=%d, 1.5%%-5.0%% gaps=%d %s",
+            len(rows),
+            len(self._screened_symbol_map),
             len(gaps),
-            len(keys),
             len(gap_candidates),
             gap_candidates[:10],
         )
@@ -473,6 +702,29 @@ class MarketScheduler:
                 logger.exception("Failed to fetch watchlist upstox_keys at market open: %s", exc)
 
         await self._upstox_feed.start(keys)
+        upstox_token = str(
+            getattr(self.settings, "upstox_analytics_token", "") or ""
+        ).strip()
+        if (
+            upstox_token
+            and keys
+            and hasattr(self._upstox_feed, "warm_prior_session_1m_candles")
+            and any(
+                len(self._upstox_feed.get_candles(k, "1m", 25)) < 21
+                for k in keys[:max_active_keys]
+            )
+        ):
+            try:
+                warmed = await self._upstox_feed.warm_prior_session_1m_candles(
+                    keys[:max_active_keys], count=30
+                )
+                logger.info(
+                    "Market open prior-session 1m warmup completed for %d/%d keys.",
+                    warmed,
+                    len(keys[:max_active_keys]),
+                )
+            except Exception as exc:
+                logger.warning("Prior-session 1m warmup failed at market open: %s", exc)
         self._market_session_active = True
         logger.info("Market session active with %d watchlist keys.", len(keys))
 
@@ -798,11 +1050,37 @@ class MarketScheduler:
                 b200_str,
             )
 
+        gate_summary = ""
+        if self._pipeline is not None:
+            if hasattr(self._pipeline, "get_daily_gate_counts"):
+                try:
+                    raw_counts = self._pipeline.get_daily_gate_counts()
+                    if isinstance(raw_counts, dict) and raw_counts:
+                        formatted_counts = ", ".join(
+                            f"{k}={v}" for k, v in raw_counts.items()
+                        )
+                        gate_summary = f", gate_counts=[{formatted_counts}]"
+                except Exception as exc:
+                    logger.debug("Failed reading pipeline daily gate counts: %s", exc)
+            elif hasattr(self._pipeline, "get_recent_rejections"):
+                try:
+                    recent = self._pipeline.get_recent_rejections(limit=50)
+                    today_rejections = [
+                        r
+                        for r in recent
+                        if getattr(r, "rejected_at", None) is not None
+                        and r.rejected_at.astimezone(IST).date() == today_ist
+                    ]
+                    if today_rejections:
+                        gate_summary = f", gate3_rejections={len(today_rejections)}"
+                except Exception as exc:
+                    logger.debug("Failed reading recent gate3 rejections: %s", exc)
+
         mode = "PAPER" if getattr(self.settings, "paper_trading", True) else "LIVE"
         summary = (
             f"Market Close ({mode}): trades={trade_count}, "
             f"daily_pnl=INR {total_pnl:.2f}, equity=INR {equity:.2f}, "
-            f"expired_proposals={expired_count}"
+            f"expired_proposals={expired_count}{gate_summary}"
         )
         logger.info(summary)
         await self._notify(summary)
@@ -811,24 +1089,23 @@ class MarketScheduler:
         """Background crash/restart recovery when started during live market hours."""
         try:
             logger.info("Active market hours detected on startup; running recovery...")
-            await self.pre_market_prep()
-            await self.market_open()
-            if self._market_session_active and hasattr(
-                self._upstox_feed, "backfill_intraday_candles"
-            ):
+            await self.pre_market_prep(is_recovery=True)
+            if hasattr(self._upstox_feed, "backfill_intraday_candles"):
                 backfill_keys = (
                     list(self._screened_symbol_map.keys())
                     or await self._fetch_active_unfrozen_keys()
                 )
                 if backfill_keys:
                     backfilled = await self._upstox_feed.backfill_intraday_candles(
-                        backfill_keys
+                        backfill_keys,
+                        count=400,
                     )
                     logger.info(
                         "Session recovery backfilled intraday candles for %d/%d keys.",
                         backfilled,
                         len(backfill_keys),
                     )
+            await self.market_open()
         except asyncio.CancelledError:
             logger.info("Market session recovery task cancelled.")
             raise

@@ -265,6 +265,7 @@ export interface RadarResponse {
   screened_symbols?: string[];
   candidates?: RadarCandidate[];
   recent_rejections?: Gate3RejectionRecord[];
+  gate_counts?: Record<string, number>;
   account_tier?: string;
   market_regime?: number;
   regime_label?: string;

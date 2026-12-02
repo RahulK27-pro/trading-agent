@@ -335,6 +335,7 @@ class RadarResponse(BaseModel):
     screened_symbols: list[str] = Field(default_factory=list)
     candidates: list[RadarCandidate] = Field(default_factory=list)
     recent_rejections: list[Gate3RejectionRecord] = Field(default_factory=list)
+    gate_counts: dict[str, int] = Field(default_factory=dict)
     account_tier: str = "PHASE_1"
     market_regime: int = 2
     regime_label: str = "Neutral / Rotational"

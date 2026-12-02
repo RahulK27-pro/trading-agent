@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - optional fallback
 
 from app.broker.upstox_feed import NIFTY_50_KEY, UpstoxFeedManager
 from app.config import get_tier_feature_flags
-from app.db import IST, get_supabase
+from app.db import IST, get_supabase, now_ist
 from app.engine.anti_loss import RiskConfig, TradeType
 from app.engine.classifier import MarketSnapshot, TradeClassifier
 from app.engine.hygiene import (
@@ -49,6 +49,8 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 MIN_BARS_REQUIRED = 21
+_FULL_DAY_1M_CANDLES_LIMIT = 400
+_WATCHLIST_CACHE_TTL = timedelta(minutes=5)
 
 _StrategyEvaluator = Callable[[StrategyContext], StrategySignal | None]
 _SWING_EVALUATORS: tuple[_StrategyEvaluator, ...] = (
@@ -229,6 +231,26 @@ def _compute_days_to_earnings(
     return delta if delta >= 0 else None
 
 
+def _compute_5m_indicators(
+    candles_5m: list[Candle],
+) -> tuple[float, float, float, float]:
+    """Compute (ema_9_5m, ema_21_5m, rsi_14_5m, volume_ratio_5m) when >= 21 5m bars exist."""
+    if len(candles_5m) < MIN_BARS_REQUIRED:
+        return 0.0, 0.0, 50.0, 1.0
+
+    closes_5m = pd.Series([float(c.close) for c in candles_5m], dtype="float64")
+    vols_5m = pd.Series(
+        [float(max(0, int(c.volume))) for c in candles_5m], dtype="float64"
+    )
+    ema_9_5m = _compute_ema(closes_5m, length=9)
+    ema_21_5m = _compute_ema(closes_5m, length=21)
+    rsi_14_5m = _compute_rsi(closes_5m, length=14)
+    vol_ma_5m = _compute_volume_ma(vols_5m, length=20)
+    latest_vol_5m = float(max(0, int(candles_5m[-1].volume)))
+    volume_ratio_5m = (latest_vol_5m / vol_ma_5m) if vol_ma_5m > 0.0 else 1.0
+    return ema_9_5m, ema_21_5m, rsi_14_5m, volume_ratio_5m
+
+
 def _dispatch_strategy(
     trade_type: TradeType,
     ctx: StrategyContext,
@@ -258,12 +280,23 @@ class QuantScanner:
         self._supabase = supabase_client
         self._watchlist_by_key: dict[str, WatchlistItem] = {}
         self._last_triggered_at: dict[str, datetime] = {}
+        self._cooldown_until: dict[str, datetime] = {}
+        self._consumed_virgin_cprs: dict[tuple[date, str], set[tuple[float, float]]] = {}
+        self._cache_lock = asyncio.Lock()
         self._cache_refresh_attempted: bool = False
         self._cache_refreshed_at: datetime | None = None
         self._manual_seeded: bool = False
+        self._account_equity: float | None = None
 
     def _get_supabase(self) -> Client:
         return self._supabase if self._supabase is not None else get_supabase()
+
+    def _is_cache_stale(self) -> bool:
+        return (
+            not self._cache_refresh_attempted
+            or self._cache_refreshed_at is None
+            or (datetime.now() - self._cache_refreshed_at) >= _WATCHLIST_CACHE_TTL
+        )
 
     def seed_watchlist(
         self, items: list[WatchlistItem], *, manual: bool = True
@@ -278,8 +311,8 @@ class QuantScanner:
         self._cache_refreshed_at = datetime.now()
         self._manual_seeded = manual
 
-    async def refresh_watchlist_cache(self) -> None:
-        """Load active watchlist rows from Supabase keyed by ``upstox_key``."""
+    async def _refresh_watchlist_cache_locked(self) -> None:
+        """Fetch active watchlist rows from Supabase while holding `_cache_lock`."""
         self._cache_refresh_attempted = True
         try:
             sb = self._get_supabase()
@@ -308,10 +341,31 @@ class QuantScanner:
                 logger.debug("Skipping invalid watchlist row %s: %s", row, exc)
 
         self.seed_watchlist(items, manual=False)
+        try:
+            sys_res = await asyncio.to_thread(
+                lambda: sb.table("system_state")
+                .select("account_equity")
+                .eq("id", "default")
+                .execute()
+            )
+            rows = sys_res.data if isinstance(sys_res.data, list) else []
+            if rows and isinstance(rows[0], dict):
+                raw_eq = rows[0].get("account_equity")
+                if raw_eq is not None:
+                    eq_val = float(raw_eq)
+                    if eq_val > 0:
+                        self._account_equity = eq_val
+        except Exception as exc:
+            logger.debug("Optional system_state equity refresh skipped: %s", exc)
         logger.info(
             "QuantScanner watchlist cache refreshed (%d active keys).",
             len(self._watchlist_by_key),
         )
+
+    async def refresh_watchlist_cache(self) -> None:
+        """Load active watchlist rows from Supabase keyed by ``upstox_key``."""
+        async with self._cache_lock:
+            await self._refresh_watchlist_cache_locked()
 
     async def _resolve_watchlist_item(self, upstox_key: str) -> WatchlistItem | None:
         """Resolve an active watchlist item or controlled NSE_EQ fallback if unseeded."""
@@ -322,12 +376,10 @@ class QuantScanner:
         ):
             return None
 
-        cache_stale = (
-            self._cache_refreshed_at is None
-            or (datetime.now() - self._cache_refreshed_at) >= timedelta(minutes=5)
-        )
-        if not self._manual_seeded and (not self._cache_refresh_attempted or cache_stale):
-            await self.refresh_watchlist_cache()
+        if not self._manual_seeded and self._is_cache_stale():
+            async with self._cache_lock:
+                if not self._manual_seeded and self._is_cache_stale():
+                    await self._refresh_watchlist_cache_locked()
 
         item = self._watchlist_by_key.get(upstox_key)
         if item is not None:
@@ -349,7 +401,25 @@ class QuantScanner:
                 )
         return None
 
+    def extend_cooldown(
+        self,
+        upstox_key: str,
+        minutes: int = 45,
+        reference_ts: datetime | None = None,
+    ) -> None:
+        """Extend per-instrument scanner cooldown after a downstream rejection."""
+        if not upstox_key or minutes <= 0:
+            return
+        anchor_ts = reference_ts or self._last_triggered_at.get(upstox_key) or now_ist()
+        until = _to_ist(anchor_ts) + timedelta(minutes=minutes)
+        existing = self._cooldown_until.get(upstox_key)
+        if existing is None or until > existing:
+            self._cooldown_until[upstox_key] = until
+
     def _is_in_cooldown(self, upstox_key: str, candle_ts: datetime) -> bool:
+        cooldown_until = self._cooldown_until.get(upstox_key)
+        if cooldown_until is not None and candle_ts < _to_ist(cooldown_until):
+            return True
         last_ts = self._last_triggered_at.get(upstox_key)
         if last_ts is None:
             return False
@@ -357,11 +427,35 @@ class QuantScanner:
         elapsed = candle_ts - _to_ist(last_ts)
         return elapsed < timedelta(minutes=cooldown_minutes)
 
+    def _record_consumed_virgin_cpr(
+        self,
+        cpr_key: tuple[date, str],
+        ctx: StrategyContext,
+        signal: StrategySignal,
+    ) -> None:
+        """Mark a triggered Virgin CPR band as consumed for the rest of the session."""
+        if signal.strategy_name != "Virgin CPR Reversal":
+            return
+        session_date = cpr_key[0]
+        stale_keys = [k for k in self._consumed_virgin_cprs if k[0] < session_date]
+        for k in stale_keys:
+            self._consumed_virgin_cprs.pop(k, None)
+
+        consumed = self._consumed_virgin_cprs.setdefault(cpr_key, set())
+        reason_text = " ".join(signal.reasons)
+        for raw_bc, raw_tc in ctx.virgin_cprs:
+            bc, tc = min(raw_bc, raw_tc), max(raw_bc, raw_tc)
+            if f"[{bc:.2f}, {tc:.2f}]" in reason_text:
+                consumed.add((raw_bc, raw_tc))
+                consumed.add((bc, tc))
+
     def _collect_candles(
         self, upstox_key: str, candle: Candle, candle_ts: datetime
     ) -> list[Candle]:
         candles = list(
-            self.upstox_feed.get_candles(upstox_key, interval="1m", limit=120)
+            self.upstox_feed.get_candles(
+                upstox_key, interval="1m", limit=_FULL_DAY_1M_CANDLES_LIMIT
+            )
         )
         normalized_tail = candle.model_copy(update={"timestamp": candle_ts})
 
@@ -468,7 +562,9 @@ class QuantScanner:
             return None
 
         # 3. Gate 1: Swing vs Intraday vs Ignore Classifier
-        risk_cfg = RiskConfig.from_settings(self.settings)
+        risk_cfg = RiskConfig.from_settings(
+            self.settings, current_equity=self._account_equity
+        )
         nifty_20_ok = bool(nifty_ema_20 > 0.0 and nifty_close > nifty_ema_20)
         nifty_50_ok = bool(nifty_ema_50 > 0.0 and nifty_close > nifty_ema_50)
         above_50_dma = (
@@ -568,14 +664,20 @@ class QuantScanner:
         opening_range = self.upstox_feed.get_opening_range(upstox_key)
         orh, orl = opening_range if opening_range is not None else (None, None)
 
-        candles_5m = self._resolve_timeframe_candles(upstox_key, "5m", 5, candles, 60)
+        candles_5m = self._resolve_timeframe_candles(upstox_key, "5m", 5, candles, 80)
         candles_15m = self._resolve_timeframe_candles(upstox_key, "15m", 15, candles, 40)
         daily_candles = list(daily_candles_map.get(upstox_key, []))
+        ema_9_5m, ema_21_5m, rsi_14_5m, volume_ratio_5m = _compute_5m_indicators(
+            candles_5m
+        )
+        session_date = candle_ts.date()
+        cpr_key = (session_date, upstox_key)
+        consumed_virgin_cprs = set(self._consumed_virgin_cprs.get(cpr_key, set()))
 
         ctx = StrategyContext(
             symbol=item.symbol,
             now_t=candle_ts.time(),
-            session_date=candle_ts.date(),
+            session_date=session_date,
             candles_1m=candles,
             candles_5m=candles_5m,
             candles_15m=candles_15m,
@@ -637,6 +739,13 @@ class QuantScanner:
             range_1m_pct=float(daily_stats.range_1m_pct),
             avg_daily_volume_20=int(daily_stats.avg_daily_volume_20),
             feature_flags=get_tier_feature_flags(risk_cfg.account_tier),
+            nifty_above_20_ema=nifty_20_ok,
+            nifty_above_50_ema=nifty_50_ok,
+            ema_9_5m=ema_9_5m,
+            ema_21_5m=ema_21_5m,
+            rsi_14_5m=rsi_14_5m,
+            volume_ratio_5m=volume_ratio_5m,
+            consumed_virgin_cprs=consumed_virgin_cprs,
         )
 
         # 5. Gate 2: Dispatch to modular strategy evaluators
@@ -644,6 +753,7 @@ class QuantScanner:
         if signal is None:
             return None
 
+        self._record_consumed_virgin_cpr(cpr_key, ctx, signal)
         self._last_triggered_at[upstox_key] = candle_ts
         reasons = [classification.reason, *signal.reasons]
 

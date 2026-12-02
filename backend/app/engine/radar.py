@@ -345,14 +345,15 @@ def build_radar_snapshot(
                 if key and sym:
                     screened_map[str(key)] = str(sym)
 
-    risk_cfg = RiskConfig.from_settings(settings)
+    scanner_equity = getattr(scanner, "_account_equity", None) if scanner is not None else None
+    risk_cfg = RiskConfig.from_settings(settings, current_equity=scanner_equity)
     candidates: list[RadarCandidate] = []
     warmed_up_count = 0
 
     for upstox_key, symbol in screened_map.items():
         if upstox_feed is None:
             continue
-        candles = list(upstox_feed.get_candles(upstox_key, interval="1m", limit=120))
+        candles = list(upstox_feed.get_candles(upstox_key, interval="1m", limit=400))
         bars_1m = len(candles)
         if bars_1m >= MIN_BARS_REQUIRED:
             warmed_up_count += 1
@@ -432,9 +433,14 @@ def build_radar_snapshot(
 
     candidates.sort(key=lambda c: c.readiness_score, reverse=True)
     rejections: list[Gate3RejectionRecord] = (
-        pipeline.get_recent_rejections(limit=10)
+        pipeline.get_recent_rejections(limit=20)
         if pipeline is not None and hasattr(pipeline, "get_recent_rejections")
         else []
+    )
+    gate_counts: dict[str, int] = (
+        dict(pipeline.get_daily_gate_counts())
+        if pipeline is not None and hasattr(pipeline, "get_daily_gate_counts")
+        else {}
     )
 
     return RadarResponse(
@@ -450,6 +456,7 @@ def build_radar_snapshot(
         screened_symbols=sorted(set(screened_map.values())),
         candidates=candidates[: max(1, max_candidates)],
         recent_rejections=rejections,
+        gate_counts=gate_counts,
         account_tier=risk_cfg.account_tier,
         market_regime=regime.regime,
         regime_label=regime.label,

@@ -58,7 +58,9 @@ class TradeClassifier:
     def _now_ist(self) -> time:
         return datetime.now(IST).time()
 
-    def _cnc_price_allowed(self, snap: MarketSnapshot) -> bool:
+    def _cnc_price_allowed(
+        self, snap: MarketSnapshot, allocated_cnc_cap: float | None = None
+    ) -> bool:
         """Check tier-specific CNC delivery price bounds."""
         if self.cfg.account_tier != "PHASE_1":
             return self.cfg.min_price <= snap.ltp <= self.cfg.max_price
@@ -66,10 +68,17 @@ class TradeClassifier:
         if self.cfg.cnc_min_price <= snap.ltp <= self.cfg.cnc_max_price:
             return True
 
+        cap = (
+            allocated_cnc_cap
+            if allocated_cnc_cap is not None
+            else AntiLossGuard(self.cfg).resolve_throttled_limits(
+                TradeType.SWING, snap.size_throttle
+            )[0]
+        )
         return (
             self.cfg.cnc_max_price < snap.ltp <= self.cfg.cnc_high_conviction_max_price
             and (snap.is_high_conviction_cnc or snap.is_gap_and_go_candidate)
-            and snap.ltp > (0.80 * self.cfg.max_cnc_capital)
+            and snap.ltp <= cap
         )
 
     def _swing_regime_allowed(self, snap: MarketSnapshot) -> bool:
@@ -145,6 +154,12 @@ class TradeClassifier:
                 "Regime 4 Deep Risk-Off: 100% Cash Preservation",
             )
 
+        guard = AntiLossGuard(self.cfg)
+        allocated_cnc_cap, _ = guard.resolve_throttled_limits(TradeType.SWING, throttle)
+        allocated_mis_cap, _ = guard.resolve_throttled_limits(
+            TradeType.INTRADAY, throttle
+        )
+
         # 3. Check Swing Eligibility (Blocked in Regime >= 3)
         in_swing_window = (time(9, 30) <= now <= time(10, 15)) or (
             time(15, 0) <= now <= time(15, 15)
@@ -155,12 +170,12 @@ class TradeClassifier:
             or snap.is_catalyst_day
         )
         adr_swing_ok = snap.adr_pct >= 3.0 or snap.is_catalyst_day
-        swing_qty = floor((self.cfg.max_cnc_capital * throttle) / snap.ltp)
+        swing_qty = floor(allocated_cnc_cap / snap.ltp)
 
         if (
             in_swing_window
             and self._swing_regime_allowed(snap)
-            and self._cnc_price_allowed(snap)
+            and self._cnc_price_allowed(snap, allocated_cnc_cap=allocated_cnc_cap)
             and snap.above_50_dma
             and snap.above_200_dma
             and adr_swing_ok
@@ -183,19 +198,19 @@ class TradeClassifier:
         in_mis_window = in_standard_mis_window or (
             gap_and_go_window and has_gap_and_go_qual
         )
-        mis_qty = floor((self.cfg.max_mis_capital * throttle) / snap.ltp)
+        mis_qty = floor(allocated_mis_cap / snap.ltp)
 
         if (
             intraday_allowed
             and in_mis_window
             and 1.0 <= snap.adr_pct <= 6.0
-            and snap.rvol >= 1.5
+            and snap.rvol >= 1.2
             and mis_qty >= 1
         ):
             label = (
                 "Qualified for Gap-and-Go MIS Intraday (09:25–10:15 window)"
                 if time(9, 25) <= now < time(9, 30)
-                else "Qualified for MIS Intraday (Active window, RVOL >= 1.5x, clean ADR)"
+                else "Qualified for MIS Intraday (Active window, RVOL >= 1.2x, clean ADR)"
             )
             return ClassificationResult(
                 TradeType.INTRADAY,

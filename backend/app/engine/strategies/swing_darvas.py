@@ -42,7 +42,12 @@ def evaluate_swing_darvas(ctx: StrategyContext) -> StrategySignal | None:
     if close <= box_high:
         return None
 
-    stop = round(box_low, 2) if box_low < close else None
+    raw_stop = (
+        max(box_low, close - 0.9 * ctx.adr_points)
+        if ctx.adr_points > 0.0
+        else box_low
+    )
+    stop = round(raw_stop, 2) if raw_stop < close else None
     target = round(close + 2.5 * (close - stop), 2) if stop is not None else None
 
     return StrategySignal(

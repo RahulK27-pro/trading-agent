@@ -153,6 +153,32 @@ def _parse_raw_candles(raw_candles: list[list[Any]]) -> list[Candle]:
     return parsed
 
 
+def _resample_1m_candles(candles_1m: list[Candle], minutes: int) -> list[Candle]:
+    """Resample 1m candles into fixed N-minute OHLCV bars in IST."""
+    if not candles_1m or minutes <= 0:
+        return []
+    buckets: dict[datetime, list[Candle]] = {}
+    for bar in candles_1m:
+        ts = _to_ist(bar.timestamp)
+        bucket_min = (ts.minute // minutes) * minutes
+        bucket_ts = ts.replace(minute=bucket_min, second=0, microsecond=0)
+        buckets.setdefault(bucket_ts, []).append(bar)
+    resampled: list[Candle] = []
+    for bucket_ts in sorted(buckets):
+        group = buckets[bucket_ts]
+        resampled.append(
+            Candle(
+                timestamp=bucket_ts,
+                open=float(group[0].open),
+                high=max(float(b.high) for b in group),
+                low=min(float(b.low) for b in group),
+                close=float(group[-1].close),
+                volume=sum(max(0, int(b.volume)) for b in group),
+            )
+        )
+    return resampled
+
+
 def _compute_sma(values: list[float], period: int) -> float:
     """Compute simple moving average over the trailing ``period`` samples."""
     if not values:
@@ -328,7 +354,7 @@ def _compute_circuit_band_pct(
 class UpstoxFeedManager:
     """Manages Upstox WebSocket v3 streaming, OHLCV aggregation, and REST queries."""
 
-    def __init__(self, settings: Any, max_candles: int = 300) -> None:
+    def __init__(self, settings: Any, max_candles: int = 450) -> None:
         self.settings = settings
         self._max_candles = max_candles
         self._candles_1m: dict[str, deque[Candle]] = {}
@@ -715,17 +741,24 @@ class UpstoxFeedManager:
     def get_candles(
         self,
         upstox_key: str,
-        interval: Literal["1m", "5m"] = "1m",
+        interval: Literal["1m", "5m", "15m"] = "1m",
         limit: int = 100,
     ) -> list[Candle]:
         """Return up to ``limit`` most recent closed candles for ``upstox_key``."""
         if limit <= 0:
             return []
-        store = self._candles_1m if interval == "1m" else self._candles_5m
-        buf = store.get(upstox_key)
-        if not buf:
-            return []
-        return list(buf)[-limit:]
+        if interval == "1m":
+            buf = self._candles_1m.get(upstox_key)
+            return list(buf)[-limit:] if buf else []
+        if interval == "5m":
+            buf = self._candles_5m.get(upstox_key)
+            return list(buf)[-limit:] if buf else []
+        if interval == "15m":
+            buf_1m = self._candles_1m.get(upstox_key)
+            if not buf_1m:
+                return []
+            return _resample_1m_candles(list(buf_1m), 15)[-limit:]
+        return []
 
     async def fetch_historical_candles(
         self,
@@ -733,6 +766,7 @@ class UpstoxFeedManager:
         interval: Literal["1minute", "5minute", "15minute", "day"] = "5minute",
         count: int = 30,
         client: httpx.AsyncClient | None = None,
+        intraday_only: bool = False,
     ) -> list[Candle]:
         """Fetch historical OHLCV candles from Upstox v3 REST API, sorted ascending."""
         if count <= 0:
@@ -748,12 +782,22 @@ class UpstoxFeedManager:
 
         if client is not None:
             return await self._fetch_historical_candles_with_client(
-                client, token, upstox_key, interval, count
+                client,
+                token,
+                upstox_key,
+                interval,
+                count,
+                intraday_only=intraday_only,
             )
 
         async with httpx.AsyncClient(timeout=20.0) as local_client:
             return await self._fetch_historical_candles_with_client(
-                local_client, token, upstox_key, interval, count
+                local_client,
+                token,
+                upstox_key,
+                interval,
+                count,
+                intraday_only=intraday_only,
             )
 
     async def _fetch_historical_candles_with_client(
@@ -763,6 +807,8 @@ class UpstoxFeedManager:
         upstox_key: str,
         interval: Literal["1minute", "5minute", "15minute", "day"],
         count: int,
+        *,
+        intraday_only: bool = False,
     ) -> list[Candle]:
         """Fetch historical candles using the supplied ``httpx.AsyncClient``."""
         unit, num = _INTERVAL_MAP[interval]
@@ -792,7 +838,7 @@ class UpstoxFeedManager:
                     exc,
                 )
 
-        if interval == "day" or len(candles_by_ts) < count:
+        if interval == "day" or (not intraday_only and len(candles_by_ts) < count):
             to_date = now_ist().date()
             lookback_days = (
                 max(60, count * 2) if interval == "day" else max(7, count // 15)
@@ -887,11 +933,17 @@ class UpstoxFeedManager:
         live_ltp: float | None = None,
     ) -> DailyStockStats:
         """Compute DailyStockStats from ascending daily OHLCV candles."""
-        closes = [float(c.close) for c in candles]
-        prev_close = closes[-1]
-        ltp = live_ltp if (live_ltp is not None and live_ltp > 0) else prev_close
+        today_ist = now_ist().date()
+        prior_candles = [
+            c for c in candles if _to_ist(c.timestamp).date() < today_ist
+        ]
+        completed_candles = prior_candles if prior_candles else candles
 
-        recent_20 = candles[-20:]
+        closes = [float(c.close) for c in completed_candles]
+        prev_close = closes[-1]
+        ltp = live_ltp if (live_ltp is not None and live_ltp > 0) else float(candles[-1].close)
+
+        recent_20 = completed_candles[-20:]
         adr_pct_samples = [
             ((float(c.high) - float(c.low)) / float(c.close)) * 100.0
             for c in recent_20
@@ -905,8 +957,8 @@ class UpstoxFeedManager:
             if recent_20
             else 0.0
         )
-        atr_14 = _compute_atr(candles, period=14)
-        atr_50 = _compute_atr(candles, period=50)
+        atr_14 = _compute_atr(completed_candles, period=14)
+        atr_50 = _compute_atr(completed_candles, period=50)
         avg_vol_20 = (
             int(round(sum(int(c.volume) for c in recent_20) / len(recent_20)))
             if recent_20
@@ -921,11 +973,11 @@ class UpstoxFeedManager:
         sma_150 = _compute_sma(closes, 150)
         sma_200 = _compute_sma(closes, 200)
         ema_200 = _compute_ema(closes, 200)
-        lookback_52w = candles[-252:]
+        lookback_52w = completed_candles[-252:]
         high_52w = max((float(c.high) for c in lookback_52w), default=0.0)
         low_52w = min((float(c.low) for c in lookback_52w), default=0.0)
 
-        recent_21 = candles[-21:]
+        recent_21 = completed_candles[-21:]
         if recent_21 and prev_close > 0:
             max_high_21 = max(float(c.high) for c in recent_21)
             min_low_21 = min(float(c.low) for c in recent_21)
@@ -933,14 +985,14 @@ class UpstoxFeedManager:
         else:
             range_1m_pct = 0.0
 
-        latest_candle = candles[-1]
+        latest_candle = completed_candles[-1]
         pdh = float(latest_candle.high)
         pdl = float(latest_candle.low)
         pdc = float(latest_candle.close)
         cpr_pivot, cpr_bc, cpr_tc, cpr_width_pct = _compute_cpr(latest_candle)
         is_narrow_cpr = bool(cpr_pivot > 0 and cpr_width_pct < 0.25)
         is_wide_cpr = bool(cpr_pivot > 0 and cpr_width_pct > 0.50)
-        virgin_cprs = _compute_virgin_cprs(candles, max_sessions=3)
+        virgin_cprs = _compute_virgin_cprs(completed_candles, max_sessions=3)
         weekly_avwap = _compute_weekly_avwap(candles, lookback=5)
         rsi_2 = _compute_rsi(closes, period=2)
 
@@ -1334,7 +1386,7 @@ class UpstoxFeedManager:
         instrument_keys: list[str],
         *,
         interval: Literal["1minute"] = "1minute",
-        count: int = 120,
+        count: int = 400,
     ) -> int:
         """Populate today's 1m/5m bars and session metrics via REST without firing callbacks."""
         keys = list(dict.fromkeys(k.strip() for k in instrument_keys if k and k.strip()))
@@ -1342,23 +1394,23 @@ class UpstoxFeedManager:
             return 0
 
         semaphore = asyncio.Semaphore(5)
-        accepts_client = (
-            "client" in inspect.signature(self.fetch_historical_candles).parameters
-        )
+        sig_params = inspect.signature(self.fetch_historical_candles).parameters
+        accepts_client = "client" in sig_params
+        accepts_intraday_only = "intraday_only" in sig_params
         now = now_ist()
         today = now.date()
 
         async def _load_one(http_client: httpx.AsyncClient, key: str) -> bool:
             async with semaphore:
                 try:
+                    kwargs: dict[str, Any] = {}
                     if accepts_client:
-                        raw_candles = await self.fetch_historical_candles(
-                            key, interval=interval, count=count, client=http_client
-                        )
-                    else:
-                        raw_candles = await self.fetch_historical_candles(
-                            key, interval=interval, count=count
-                        )
+                        kwargs["client"] = http_client
+                    if accepts_intraday_only:
+                        kwargs["intraday_only"] = True
+                    raw_candles = await self.fetch_historical_candles(
+                        key, interval=interval, count=count, **kwargs
+                    )
                 except Exception as exc:
                     logger.debug("Intraday backfill failed for %s: %s", key, exc)
                     return False
@@ -1394,26 +1446,36 @@ class UpstoxFeedManager:
         self._roll_session_if_new_day(upstox_key, session_date)
 
         merged_by_ts: dict[datetime, Candle] = {c.timestamp: c for c in today_candles}
+        prior_by_ts: dict[datetime, Candle] = {}
         existing_1m = self._candles_1m.get(upstox_key)
         if existing_1m:
             for existing in existing_1m:
                 ts_ist = _to_ist(existing.timestamp)
+                normalized = existing.model_copy(update={"timestamp": ts_ist})
                 if ts_ist.date() == session_date:
-                    merged_by_ts.setdefault(
-                        ts_ist, existing.model_copy(update={"timestamp": ts_ist})
-                    )
+                    merged_by_ts.setdefault(ts_ist, normalized)
+                elif ts_ist.date() < session_date:
+                    prior_by_ts[ts_ist] = normalized
 
         ordered = [merged_by_ts[ts] for ts in sorted(merged_by_ts)]
+        prior_ordered = [prior_by_ts[ts] for ts in sorted(prior_by_ts)]
+        combined = [*prior_ordered, *ordered]
         self._candles_1m[upstox_key] = deque(
-            ordered[-self._max_candles :], maxlen=self._max_candles
+            combined[-self._max_candles :], maxlen=self._max_candles
         )
 
-        # Reset today's derived 5m/session trackers so replay is idempotent.
+        # Reset today's derived 1m/5m/session trackers so replay is idempotent.
         self._candles_5m[upstox_key] = deque(maxlen=self._max_candles)
+        self._open_1m.pop(upstox_key, None)
         self._open_5m.pop(upstox_key, None)
         self._session_open_price.pop(upstox_key, None)
         self._session_volume.pop(upstox_key, None)
-        self._opening_range.pop(upstox_key, None)
+        has_backfilled_or = any(
+            time(9, 15) <= _to_ist(c.timestamp).time() < time(9, 30)
+            for c in today_candles
+        )
+        if has_backfilled_or:
+            self._opening_range.pop(upstox_key, None)
 
         total_vol = 0
         for bar in ordered:
@@ -1455,6 +1517,88 @@ class UpstoxFeedManager:
         if upstox_key not in self._latest_ltp:
             self._latest_ltp[upstox_key] = float(latest_bar.close)
             self._latest_ltp_ts[upstox_key] = latest_bar.timestamp
+
+    async def warm_prior_session_1m_candles(
+        self,
+        instrument_keys: list[str],
+        count: int = 30,
+    ) -> int:
+        """Prepend prior-session 1m candles for keys below 21 bars without altering session VWAP/OR."""
+        keys = list(dict.fromkeys(k.strip() for k in instrument_keys if k and k.strip()))
+        if not keys or count <= 0:
+            return 0
+
+        pending_keys = [
+            key for key in keys if len(self._candles_1m.get(key, ())) < 21
+        ]
+        if not pending_keys:
+            return 0
+
+        semaphore = asyncio.Semaphore(5)
+        accepts_client = (
+            "client" in inspect.signature(self.fetch_historical_candles).parameters
+        )
+        today_ist = now_ist().date()
+        fetch_count = count + 30
+
+        async def _warm_one(http_client: httpx.AsyncClient, key: str) -> bool:
+            if len(self._candles_1m.get(key, ())) >= 21:
+                return False
+            async with semaphore:
+                try:
+                    if accepts_client:
+                        raw_candles = await self.fetch_historical_candles(
+                            key,
+                            interval="1minute",
+                            count=fetch_count,
+                            client=http_client,
+                        )
+                    else:
+                        raw_candles = await self.fetch_historical_candles(
+                            key,
+                            interval="1minute",
+                            count=fetch_count,
+                        )
+                except Exception as exc:
+                    logger.debug("Prior-session 1m warmup failed for %s: %s", key, exc)
+                    return False
+
+            if len(self._candles_1m.get(key, ())) >= 21:
+                return False
+
+            prior_candles = sorted(
+                (
+                    c.model_copy(update={"timestamp": _to_ist(c.timestamp)})
+                    for c in raw_candles
+                    if _to_ist(c.timestamp).date() < today_ist
+                ),
+                key=lambda c: c.timestamp,
+            )[-count:]
+            if not prior_candles:
+                return False
+
+            merged_by_ts: dict[datetime, Candle] = {
+                c.timestamp: c for c in prior_candles
+            }
+            existing_buf = self._candles_1m.get(key)
+            if existing_buf:
+                for existing in existing_buf:
+                    ts_ist = _to_ist(existing.timestamp)
+                    merged_by_ts[ts_ist] = existing.model_copy(
+                        update={"timestamp": ts_ist}
+                    )
+
+            ordered = [merged_by_ts[ts] for ts in sorted(merged_by_ts)]
+            self._candles_1m[key] = deque(
+                ordered[-self._max_candles :], maxlen=self._max_candles
+            )
+            return True
+
+        async with httpx.AsyncClient(timeout=20.0) as shared_client:
+            results = await asyncio.gather(
+                *(_warm_one(shared_client, key) for key in pending_keys)
+            )
+        return sum(1 for ok in results if ok)
 
     def get_india_vix(self) -> float | None:
         """Return latest cached India VIX level, or None if unavailable."""

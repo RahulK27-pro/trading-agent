@@ -12,8 +12,13 @@ _CLOSE_START = time(15, 0)
 _CLOSE_END = time(15, 15)
 _MIN_VOLUME_RATIO = 1.5
 _MAX_ATR_PCT = 0.05
-_MAX_RANGE_1M_PCT = 10.0
+_MIN_RANGE_1M_CAP_PCT = 15.0
+_MAX_RANGE_1M_CAP_PCT = 22.0
+_RANGE_1M_ADR_MULT = 6.0
 _MIN_RS_RATING = 70.0
+_SWING_STOP_ADR_MULT = 0.85
+_SWING_STOP_MIN_PCT = 0.02
+_SWING_STOP_MAX_ADR_MULT = 0.95
 
 
 def _passes_stage2_trend(ctx: StrategyContext) -> bool:
@@ -39,7 +44,11 @@ def _passes_vcp_contraction(ctx: StrategyContext) -> bool:
         return False
     if ctx.atr_14 > 0.0 and ctx.atr_50 > 0.0 and ctx.atr_14 >= ctx.atr_50:
         return False
-    if ctx.range_1m_pct > 0.0 and ctx.range_1m_pct >= _MAX_RANGE_1M_PCT:
+    max_range_1m_pct = min(
+        _MAX_RANGE_1M_CAP_PCT,
+        max(_MIN_RANGE_1M_CAP_PCT, ctx.adr_pct * _RANGE_1M_ADR_MULT),
+    )
+    if ctx.range_1m_pct > 0.0 and ctx.range_1m_pct > max_range_1m_pct:
         return False
     return True
 
@@ -73,11 +82,10 @@ def evaluate_swing_vcp_sepa(ctx: StrategyContext) -> StrategySignal | None:
         return None
 
     close = ctx.close_price
-    stop: float | None = None
-    if 0.0 < ctx.low_price < close:
-        stop = round(ctx.low_price, 2)
-    elif ctx.atr_14 > 0.0:
-        stop = round(close - 1.5 * ctx.atr_14, 2)
+    stop_dist = max(ctx.adr_points * _SWING_STOP_ADR_MULT, close * _SWING_STOP_MIN_PCT)
+    if ctx.adr_points > 0.0:
+        stop_dist = min(stop_dist, ctx.adr_points * _SWING_STOP_MAX_ADR_MULT)
+    stop = round(max(0.01, close - stop_dist), 2) if close > 0.0 else None
 
     target = round(close + 2.5 * (close - stop), 2) if stop is not None and close > stop else None
 

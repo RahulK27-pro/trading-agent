@@ -8,11 +8,12 @@
 
 | Tier | Equity Band | Max Open Positions | Risk / Trade | Daily Loss Cap | Max MIS Leverage | CNC Price Bounds | Strategy / Trim Feature Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **PHASE_1** | `< ₹25,000` | `1` | `3.0%` (₹60 cap at ₹2,000) | `5.0%` (₹100 cap at ₹2,000) | `2.25x` (₹4,500 at ₹2,000) | ₹100 – ₹750 (up to ₹1,850 high-conviction) | **Locked:** `CONNORS_RSI2`, `BOLLINGER_ZSCORE`, `VWAP_2SD_FADE`, `CNC_PARTIAL_TRIMS`<br>**Unlocked:** `DARVAS_BOX`, `AVWAP_PULLBACK` |
+| **PHASE_1** | `< ₹25,000` | `1` | `3.0%` (₹60 cap at ₹2,000) | `5.0%` (₹100 cap at ₹2,000) | `2.25x` (₹4,500 at ₹2,000) | ₹100 – ₹750 unconditional (`₹750 – ₹1,850` high-conviction / Gap-and-Go `<=` CNC cap) | **Locked:** `CONNORS_RSI2`, `BOLLINGER_ZSCORE`, `VWAP_2SD_FADE`, `CNC_PARTIAL_TRIMS`<br>**Unlocked:** `DARVAS_BOX`, `AVWAP_PULLBACK` |
 | **PHASE_2** | `₹25,000 – < ₹1,00,000` | `3` | `1.5%` | `2.0%` | `2.0x` | `>= ₹100` (unrestricted upper) | **All Unlocked** |
 | **PHASE_3** | `>= ₹1,00,000` | `6` | `1.0%` | `2.0%` | `1.0x` | `>= ₹100` (unrestricted upper) | **All Unlocked** |
 
 - **Integer Quantities Only:** `qty = floor(allocated_capital / entry_price)`. Reject if `qty < 1`.
+- **Phase-1 Capital-Floor Protection:** In `PHASE_1`, Groww's fixed fees make sub-`₹1,900` CNC and sub-`₹3,500` MIS orders mathematically unviable. Regime 2 (`0.75` throttle) therefore keeps viable `₹1,900` CNC / `₹4,500` MIS sizing and `₹60` risk cap instead of sub-fee truncation; Regime 3 (`0.50` throttle) keeps `₹4,500` MIS sizing (`1` viable trade) while throttling max rupee risk to `max(₹45, max_risk × throttle)` (Regime 4 remains `0%` cash preservation).
 - **Exact Groww Round-Trip Fee Engine (`calculate_groww_round_trip_fee`):**
   - **Brokerage:** `min(₹20, max(₹5, 0.1% × leg_value))` per buy/sell leg (`1 buy + num_exits sells`).
   - **CNC DP Charge (DP Lock `< ₹25k`):** `₹23.60 × num_exits` (`₹20 + 18% GST` per sell transaction). `CNC_PARTIAL_TRIMS` is **locked** in `PHASE_1` (`< ₹25,000`) to prevent multiple ₹23.60 DP charges from eroding small positions. (`MIS` DP charge = `₹0`).
@@ -81,6 +82,7 @@ Evaluated using Nifty 50 (`20/50/200 EMA`), India VIX, and 5-day smoothed Nifty 
 7. **Bollinger Z-Score (`BOLLINGER_ZSCORE` — Phase 2/3 only):** Mean-reversion entry on extreme negative Z-score within primary uptrend.
 
 ### B. Intraday Strategies (MIS — Target: +1.5% to +2.5%, Min R:R 1:2.0)
+*Gate-1 Intraday RVOL Floor:* `>= 1.2x` (allows pullbacks, Virgin CPR, PDH/PDL sweeps, and declining-volume 2-SD fades to reach Gate 2, while `ORB` and `EP` still enforce `RVOL >= 2.0x` in Gate 2).
 1. **Opening Range Breakout (ORB) [09:30–10:30]:** 5m close outside 09:15–09:30 ORH/ORL + Volume > 2× avg + aligned with VWAP.
 2. **Institutional VWAP Pullback [10:30–12:00]:** Clean trend above/below VWAP → light-volume pullback to VWAP → enter on rejection candle. Stop just beyond VWAP.
 3. **Gap-and-Go [09:25–10:15]:** 2%–5% news gap → holds for 5–15m without fading → enter on new intraday high/low.

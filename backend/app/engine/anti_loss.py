@@ -242,6 +242,34 @@ class AntiLossGuard:
             return "2 consecutive losses today — trading locked"
         return None
 
+    def resolve_throttled_limits(
+        self, trade_type: TradeType, size_throttle: float = 1.0
+    ) -> tuple[float, float]:
+        """Compute regime-throttled capital allocation and rupee risk cap.
+
+        In PHASE_1, Groww's fixed fees make sub-₹1,900 CNC and sub-₹3,500 MIS
+        orders mathematically unviable, so capital stays at the tier floor
+        while Regime 3 gently throttles max rupee risk to >= ₹45.0.
+        """
+        throttle = max(0.0, min(1.0, float(size_throttle)))
+        if throttle <= 0.0 or trade_type == TradeType.IGNORE:
+            return 0.0, 0.0
+
+        base_cap = (
+            self.cfg.max_cnc_capital
+            if trade_type == TradeType.SWING
+            else self.cfg.max_mis_capital
+        )
+        if self.cfg.account_tier == "PHASE_1":
+            allocated_cap = base_cap
+            if throttle >= 0.75:
+                max_rupee_risk = max(60.0, self.cfg.max_risk_per_trade)
+            else:
+                max_rupee_risk = max(45.0, self.cfg.max_risk_per_trade * throttle)
+            return allocated_cap, max_rupee_risk
+
+        return base_cap * throttle, self.cfg.max_risk_per_trade * throttle
+
     def validate_proposal(
         self,
         trade_type: TradeType,
@@ -269,7 +297,7 @@ class AntiLossGuard:
             return False, "Ignored candidate cannot be traded", 0
 
         if size_throttle <= 0.0:
-            return False, "Regime 4 Cash Preservation: size throttle <= 0", 0
+            return False, "Regime 4 Deep Risk-Off: 100% Cash Preservation", 0
 
         breaker_reason = self._check_account_breakers(
             trade_type,
@@ -300,14 +328,9 @@ class AntiLossGuard:
             )
 
         # 2. Integer quantity within Regime-throttled capital & rupee risk cap
-        throttle = min(1.0, float(size_throttle))
-        base_cap = (
-            self.cfg.max_cnc_capital
-            if trade_type == TradeType.SWING
-            else self.cfg.max_mis_capital
+        allocated_cap, max_rupee_risk = self.resolve_throttled_limits(
+            trade_type, size_throttle
         )
-        allocated_cap = base_cap * throttle
-        max_rupee_risk = self.cfg.max_risk_per_trade * throttle
 
         qty_by_capital = floor(allocated_cap / entry)
         qty_by_risk = floor(max_rupee_risk / risk_per_share)
