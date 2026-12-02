@@ -296,6 +296,7 @@ class RadarCandidate(BaseModel):
     symbol: str
     upstox_key: str
     ltp: float
+    likely_side: TradeSide | None = None
     likely_trade_type: TradeTypeStr
     likely_setup: str
     readiness_score: float = Field(ge=0.0, le=100.0)

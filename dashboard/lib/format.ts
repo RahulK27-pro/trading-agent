@@ -144,3 +144,37 @@ export function computeNetRiskReward(
   const reward = Math.abs(targetPrice - entryPrice) * quantity;
   return Math.max(0, (reward - estimatedFees) / risk);
 }
+
+/**
+ * Computes targeted price move % and net rupee/capital profit % after estimated fees.
+ */
+export function computeTargetProfitStats(
+  side: "BUY" | "SELL",
+  entryPrice: number,
+  targetPrice: number,
+  quantity: number,
+  estimatedFees: number
+): {
+  targetMovePct: number;
+  grossProfit: number;
+  netProfit: number;
+  netCapitalPct: number;
+} | null {
+  if (!Number.isFinite(entryPrice) || !Number.isFinite(targetPrice) || entryPrice <= 0) {
+    return null;
+  }
+  const directionalDiff =
+    side === "BUY" ? targetPrice - entryPrice : entryPrice - targetPrice;
+  const targetMovePct = (directionalDiff / entryPrice) * 100;
+  const qty = Math.max(0, Number(quantity) || 0);
+  const grossProfit = directionalDiff * qty;
+  const netProfit = grossProfit - (Number(estimatedFees) || 0);
+  const deployedCapital = entryPrice * qty;
+  const netCapitalPct = deployedCapital > 0 ? (netProfit / deployedCapital) * 100 : 0;
+  return {
+    targetMovePct,
+    grossProfit,
+    netProfit,
+    netCapitalPct,
+  };
+}

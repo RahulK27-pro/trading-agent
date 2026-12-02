@@ -1861,6 +1861,7 @@ def test_api_radar_developing_setups_and_window(
         assert data["screened_symbols"] == ["HDFCBANK", "RELIANCE"]
         assert len(data["candidates"]) == 2
         assert data["candidates"][0]["symbol"] == "HDFCBANK"
+        assert data["candidates"][0]["likely_side"] in ("BUY", "SELL")
         assert data["candidates"][0]["bars_1m"] == 24
         assert "13:30 IST" in data["candidates"][0]["blocker"]
         assert data["candidates"][1]["symbol"] == "RELIANCE"

@@ -15,8 +15,10 @@ import {
   TradeTypeBadge,
 } from "@/components/StatusBadges";
 import {
+  computeTargetProfitStats,
   formatInr,
   formatIstTime,
+  formatSignedInr,
   getErrorMessage,
   getRemainingSeconds,
   resolveEstimatedFees,
@@ -73,6 +75,13 @@ export function PendingProposalCard({
     proposal.risk_reward;
   const resolvedProduct =
     productType ?? (tradeType === "SWING" ? "CNC" : "MIS");
+  const targetStats = computeTargetProfitStats(
+    proposal.side,
+    Number(proposal.entry_price),
+    Number(proposal.target_price),
+    Number(proposal.quantity),
+    estimatedFees
+  );
 
   async function handleAction(action: "approve" | "reject") {
     setSubmitting(action);
@@ -174,9 +183,22 @@ export function PendingProposalCard({
             <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
               Target
             </div>
-            <div className="mt-0.5 text-sm font-bold text-emerald-400 tabular-nums">
-              {formatInr(proposal.target_price)}
+            <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5 text-sm font-bold text-emerald-400 tabular-nums">
+              <span>{formatInr(proposal.target_price)}</span>
+              {targetStats && (
+                <span className="text-xs font-semibold text-emerald-300">
+                  ({targetStats.targetMovePct >= 0 ? "+" : ""}
+                  {targetStats.targetMovePct.toFixed(2)}%)
+                </span>
+              )}
             </div>
+            {targetStats && (
+              <div className="mt-0.5 text-[11px] font-medium text-emerald-300/80 tabular-nums">
+                Net {formatSignedInr(targetStats.netProfit)} (
+                {targetStats.netCapitalPct >= 0 ? "+" : ""}
+                {targetStats.netCapitalPct.toFixed(2)}%)
+              </div>
+            )}
           </div>
 
           <div className="rounded-lg border border-slate-800/80 bg-[#070b14]/70 px-3 py-2">

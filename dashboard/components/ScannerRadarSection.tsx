@@ -9,7 +9,7 @@ import {
   Radar,
   RefreshCw,
 } from "lucide-react";
-import { StrategyBadge, TradeTypeBadge } from "@/components/StatusBadges";
+import { SideBadge, StrategyBadge, TradeTypeBadge } from "@/components/StatusBadges";
 import { formatInr, formatIstTime } from "@/lib/format";
 import type { BackendHealth, RadarCandidate, RadarResponse } from "@/lib/types";
 
@@ -74,8 +74,8 @@ function ReadinessBar({ score }: { score: number }) {
     pct >= 75
       ? "bg-emerald-400"
       : pct >= 50
-      ? "bg-amber-400"
-      : "bg-slate-500";
+        ? "bg-amber-400"
+        : "bg-slate-500";
   return (
     <div className="flex items-center gap-2">
       <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-800">
@@ -193,13 +193,12 @@ export function ScannerRadarSection({
       <div className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-[#0f172a] p-3.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <Clock
-            className={`h-4 w-4 shrink-0 ${
-              isOffline
-                ? "text-slate-500"
-                : isActiveWindow
+            className={`h-4 w-4 shrink-0 ${isOffline
+              ? "text-slate-500"
+              : isActiveWindow
                 ? "text-emerald-400"
                 : "text-amber-400"
-            }`}
+              }`}
           />
           <span className="font-semibold text-white">
             {isOffline
@@ -232,23 +231,21 @@ export function ScannerRadarSection({
             )}
             {indiaVix != null && (
               <span
-                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${
-                  indiaVix > 25
-                    ? "bg-rose-500/15 text-rose-300 ring-rose-500/30"
-                    : indiaVix >= 22
+                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${indiaVix > 25
+                  ? "bg-rose-500/15 text-rose-300 ring-rose-500/30"
+                  : indiaVix >= 22
                     ? "bg-amber-500/15 text-amber-300 ring-amber-500/30"
                     : "bg-slate-800/90 text-slate-300 ring-slate-700"
-                }`}
+                  }`}
               >
                 VIX {indiaVix.toFixed(1)}
               </span>
             )}
             <span
-              className={`rounded-md px-2 py-0.5 font-semibold ${
-                radar?.nifty_above_20_ema && radar?.nifty_above_50_ema
-                  ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-500/30"
-                  : "bg-slate-800 text-slate-300 ring-1 ring-inset ring-slate-700"
-              }`}
+              className={`rounded-md px-2 py-0.5 font-semibold ${radar?.nifty_above_20_ema && radar?.nifty_above_50_ema
+                ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-500/30"
+                : "bg-slate-800 text-slate-300 ring-1 ring-inset ring-slate-700"
+                }`}
             >
               Nifty 20/50 EMA:{" "}
               {radar?.nifty_above_20_ema ? "20✓" : "20✗"} ·{" "}
@@ -306,6 +303,7 @@ export function ScannerRadarSection({
                     </td>
                     <td className="px-4 py-2.5">
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {c.likely_side && <SideBadge side={c.likely_side} />}
                         <TradeTypeBadge tradeType={c.likely_trade_type} />
                         <StrategyBadge strategy={c.likely_setup} />
                       </div>
@@ -314,13 +312,12 @@ export function ScannerRadarSection({
                       {formatInr(c.ltp)}
                     </td>
                     <td
-                      className={`px-4 py-2.5 text-right font-semibold tabular-nums ${
-                        c.rvol >= 2.0
-                          ? "text-emerald-400"
-                          : c.rvol >= 1.5
+                      className={`px-4 py-2.5 text-right font-semibold tabular-nums ${c.rvol >= 2.0
+                        ? "text-emerald-400"
+                        : c.rvol >= 1.5
                           ? "text-amber-300"
                           : "text-slate-300"
-                      }`}
+                        }`}
                     >
                       {c.rvol.toFixed(2)}x
                     </td>
@@ -355,6 +352,7 @@ export function ScannerRadarSection({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-bold text-white">{c.symbol}</span>
+                    {c.likely_side && <SideBadge side={c.likely_side} />}
                     <TradeTypeBadge tradeType={c.likely_trade_type} />
                     <StrategyBadge strategy={c.likely_setup} />
                   </div>
@@ -428,11 +426,10 @@ export function ScannerRadarSection({
                 Risk: {riskRejectedCount}
               </span>
               <span
-                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${
-                  proposalsCount > 0
-                    ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
-                    : "bg-slate-800 text-slate-300 ring-slate-700"
-                }`}
+                className={`rounded-md px-2 py-0.5 font-semibold ring-1 ring-inset ${proposalsCount > 0
+                  ? "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30"
+                  : "bg-slate-800 text-slate-300 ring-slate-700"
+                  }`}
               >
                 Proposals: {proposalsCount}
               </span>
@@ -444,9 +441,8 @@ export function ScannerRadarSection({
               <button
                 type="button"
                 onClick={() => setShowRejections((prev) => !prev)}
-                className={`flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold text-slate-300 transition hover:text-white ${
-                  triggersCount > 0 ? "border-t border-slate-800" : ""
-                }`}
+                className={`flex w-full items-center justify-between px-4 py-2.5 text-left text-xs font-semibold text-slate-300 transition hover:text-white ${triggersCount > 0 ? "border-t border-slate-800" : ""
+                  }`}
               >
                 <span className="inline-flex items-center gap-2">
                   <Filter className="h-3.5 w-3.5 text-amber-400" />

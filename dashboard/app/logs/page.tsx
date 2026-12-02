@@ -14,6 +14,7 @@ import {
 } from "@/components/StatusBadges";
 import {
   computeNetRiskReward,
+  computeTargetProfitStats,
   formatInr,
   formatIstDateTime,
   formatSignedInr,
@@ -260,6 +261,13 @@ export default function AuditLogsPage() {
                 proposal.net_risk_reward ??
                 proposal.agent_reasoning?.risk?.net_risk_reward ??
                 proposal.risk_reward;
+              const targetStats = computeTargetProfitStats(
+                proposal.side,
+                Number(proposal.entry_price),
+                Number(proposal.target_price),
+                Number(proposal.quantity),
+                estimatedFees
+              );
 
               return (
                 <article
@@ -315,6 +323,16 @@ export default function AuditLogsPage() {
                         <span className="text-slate-400">TGT: </span>
                         <span className="font-semibold text-emerald-400">
                           {formatInr(proposal.target_price)}
+                          {targetStats && (
+                            <span className="ml-1 text-emerald-300/90">
+                              ({targetStats.targetMovePct >= 0 ? "+" : ""}
+                              {targetStats.targetMovePct.toFixed(2)}%
+                              {targetStats.netCapitalPct !== 0
+                                ? ` · Net ${targetStats.netCapitalPct >= 0 ? "+" : ""}${targetStats.netCapitalPct.toFixed(2)}%`
+                                : ""}
+                              )
+                            </span>
+                          )}
                         </span>
                       </div>
                       <div>

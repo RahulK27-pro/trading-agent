@@ -20,6 +20,7 @@ from app.models import (
     Gate3RejectionRecord,
     RadarCandidate,
     RadarResponse,
+    TradeSide,
     TradeTypeStr,
 )
 
@@ -229,6 +230,45 @@ def _infer_likely_setup(
     return ("INTRADAY", mis_setup, mis_score)
 
 
+def _infer_likely_side(
+    *,
+    ltp: float,
+    stats: DailyStockStats,
+    candles: list[Candle],
+    likely_trade_type: TradeTypeStr,
+    likely_setup: str,
+    gap_pct: float,
+    vwap_dist_pct: float | None,
+) -> TradeSide:
+    """Infer directional bias (BUY/SELL) for a developing radar candidate."""
+    if likely_trade_type == "SWING":
+        return "BUY"
+
+    if likely_setup == "Exhaustion Reversal" and vwap_dist_pct is not None:
+        return "SELL" if vwap_dist_pct > 0 else "BUY"
+
+    if vwap_dist_pct is not None and abs(vwap_dist_pct) > 0.05:
+        return "BUY" if vwap_dist_pct > 0 else "SELL"
+
+    if len(candles) >= 21:
+        closes = [float(c.close) for c in candles[-40:]]
+        alpha_9, alpha_21 = 2.0 / 10.0, 2.0 / 22.0
+        ema_9 = sum(closes[:9]) / 9.0
+        for p in closes[9:]:
+            ema_9 = p * alpha_9 + ema_9 * (1.0 - alpha_9)
+        ema_21 = sum(closes[:21]) / 21.0
+        for p in closes[21:]:
+            ema_21 = p * alpha_21 + ema_21 * (1.0 - alpha_21)
+        if ema_9 != ema_21:
+            return "BUY" if ema_9 > ema_21 else "SELL"
+
+    if abs(gap_pct) >= 0.2:
+        return "BUY" if gap_pct > 0 else "SELL"
+    if stats.prev_close > 0:
+        return "BUY" if ltp >= stats.prev_close else "SELL"
+    return "BUY"
+
+
 def _resolve_blocker(
     *,
     is_trading_day: bool,
@@ -410,11 +450,22 @@ def build_radar_snapshot(
             risk_cfg=risk_cfg,
         )
 
+        likely_side = _infer_likely_side(
+            ltp=ltp,
+            stats=stats,
+            candles=candles,
+            likely_trade_type=likely_type,
+            likely_setup=likely_setup,
+            gap_pct=gap_pct,
+            vwap_dist_pct=vwap_dist_pct,
+        )
+
         candidates.append(
             RadarCandidate(
                 symbol=symbol,
                 upstox_key=upstox_key,
                 ltp=round(ltp, 2),
+                likely_side=likely_side,
                 likely_trade_type=likely_type,
                 likely_setup=likely_setup,
                 readiness_score=readiness_score,

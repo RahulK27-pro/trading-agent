@@ -227,6 +227,7 @@ export interface RadarCandidate {
   symbol: string;
   upstox_key: string;
   ltp: number;
+  likely_side?: TradeSide | null;
   likely_trade_type: TradeType;
   likely_setup: string;
   readiness_score: number;
